@@ -266,7 +266,7 @@ pub fn discover_projects() -> Result<Vec<Project>> {
     }
 
     // Sort by last modified, newest first
-    projects.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    projects.sort_by_key(|p| std::cmp::Reverse(p.last_modified));
     Ok(projects)
 }
 
@@ -328,7 +328,7 @@ pub fn discover_sessions(project: &Project) -> Result<Vec<Session>> {
     }
 
     // Sort by last modified, newest first
-    sessions.sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+    sessions.sort_by_key(|s| std::cmp::Reverse(s.last_modified));
     Ok(sessions)
 }
 
@@ -448,7 +448,7 @@ pub fn discover_agents(session: &Session) -> Result<Vec<Agent>> {
 
     // Sort: Main first (already at index 0), then sub-agents by last_modified (newest first)
     if agents.len() > 1 {
-        agents[1..].sort_by(|a, b| b.last_modified.cmp(&a.last_modified));
+        agents[1..].sort_by_key(|a| std::cmp::Reverse(a.last_modified));
     }
 
     Ok(agents)
