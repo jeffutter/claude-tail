@@ -151,8 +151,49 @@ fn read_ai_title(path: &Path) -> Option<String> {
     })
 }
 
-/// Computes the last modified time for a project by finding the most recent
-/// session JSONL file. Falls back to the project directory's mtime if no sessions exist.
+/// The `agent-{id}.jsonl` logs directly in `dir`, each with its id.
+fn agent_logs(dir: &Path) -> impl Iterator<Item = (PathBuf, String)> + use<> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "jsonl" {
+                return None;
+            }
+            let id = path.file_stem()?.to_str()?.strip_prefix("agent-")?;
+            let id = id.to_string();
+            Some((path, id))
+        })
+}
+
+/// The directories under `subagents/workflows/`, one per workflow run.
+fn workflow_runs(subagents_dir: &Path) -> impl Iterator<Item = PathBuf> {
+    std::fs::read_dir(subagents_dir.join("workflows"))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|run| run.path())
+}
+
+/// When a session last did anything, in its main log or in a sub-agent.
+///
+/// The main log is read for its newest timestamp, because its modification time
+/// can be much later than its last entry. Sub-agent logs are only stat'ed: a
+/// session can have well over a hundred, and the lists are rebuilt every few
+/// seconds.
+fn session_last_modified(log_path: &Path) -> SystemTime {
+    let subagents_dir = log_path.with_extension("").join("subagents");
+    std::iter::once(subagents_dir.clone())
+        .chain(workflow_runs(&subagents_dir))
+        .flat_map(|dir| agent_logs(&dir))
+        .filter_map(|(path, _)| std::fs::metadata(path).ok()?.modified().ok())
+        .fold(get_last_jsonl_timestamp(log_path), SystemTime::max)
+}
+
+/// The last activity of a project's newest session. Falls back to the project
+/// directory's mtime if no sessions exist.
 fn compute_project_last_modified(project_path: &Path) -> SystemTime {
     let mut max_modified = SystemTime::UNIX_EPOCH;
 
@@ -161,7 +202,7 @@ fn compute_project_last_modified(project_path: &Path) -> SystemTime {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|e| e.to_str()) == Some("jsonl") {
-                let modified = get_last_jsonl_timestamp(&path);
+                let modified = session_last_modified(&path);
                 if modified > max_modified {
                     max_modified = modified;
                 }
@@ -393,7 +434,7 @@ pub fn discover_sessions(project: &Project) -> Result<Vec<Session>> {
                 .unwrap_or("")
                 .to_string();
 
-            let last_modified = get_last_jsonl_timestamp(&path);
+            let last_modified = session_last_modified(&path);
 
             let summary =
                 read_ai_title(&path).or_else(|| summaries.get(&session_id).cloned().flatten());
@@ -491,18 +532,16 @@ pub fn discover_agents(session: &Session) -> Result<Vec<Agent>> {
     let subagents_dir = session_dir.join("subagents");
     collect_agents(&subagents_dir, None, &mut agents);
 
-    if let Ok(runs) = std::fs::read_dir(subagents_dir.join("workflows")) {
-        let scripts = script_names(&session_dir.join("workflows").join("scripts"));
-        for run in runs.flatten() {
-            let run_id = run.file_name().to_string_lossy().into_owned();
-            // Scripts are saved as `{workflow name}-{run id}.js`
-            let suffix = format!("-{run_id}.js");
-            let workflow = scripts
-                .iter()
-                .find_map(|s| s.strip_suffix(&suffix))
-                .unwrap_or(&run_id);
-            collect_agents(&run.path(), Some(workflow), &mut agents);
-        }
+    let scripts = script_names(&session_dir.join("workflows").join("scripts"));
+    for run in workflow_runs(&subagents_dir) {
+        let run_id = run.file_name().unwrap_or_default().to_string_lossy();
+        // Scripts are saved as `{workflow name}-{run id}.js`
+        let suffix = format!("-{run_id}.js");
+        let workflow = scripts
+            .iter()
+            .find_map(|s| s.strip_suffix(&suffix))
+            .unwrap_or(&run_id);
+        collect_agents(&run, Some(workflow), &mut agents);
     }
 
     agents[1..].sort_by_key(|a| std::cmp::Reverse(a.last_modified));
@@ -529,25 +568,13 @@ struct AgentMeta {
 
 /// Appends the `agent-*.jsonl` logs found directly in `dir`.
 fn collect_agents(dir: &Path, workflow: Option<&str>, agents: &mut Vec<Agent>) {
-    let found: Vec<(PathBuf, String, AgentMeta)> = std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|entry| {
-            let path = entry.path();
-            if path.extension()? != "jsonl" {
-                return None;
-            }
-            let id = path
-                .file_stem()?
-                .to_str()?
-                .strip_prefix("agent-")?
-                .to_string();
+    let found: Vec<(PathBuf, String, AgentMeta)> = agent_logs(dir)
+        .map(|(path, id)| {
             let meta = std::fs::read(path.with_extension("meta.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
-            Some((path, id, meta))
+            (path, id, meta)
         })
         .collect();
 
@@ -773,6 +800,79 @@ mod tests {
         );
         let expected: DateTime<Utc> = "2020-01-02T03:04:05Z".parse().unwrap();
         assert_eq!(get_last_jsonl_timestamp(&path), SystemTime::from(expected));
+    }
+
+    fn at(time: &str) -> SystemTime {
+        time.parse::<DateTime<Utc>>().unwrap().into()
+    }
+
+    /// Writes a session's main log, with its one entry timestamped `time`.
+    fn write_session(store: &Path, id: &str, time: &str) {
+        write(
+            &store.join(format!("{id}.jsonl")),
+            &format!("{{\"timestamp\":\"{time}\"}}\n"),
+        );
+    }
+
+    /// Writes a log under `store`, last modified at `time`.
+    fn write_modified(store: &Path, log: &str, time: &str) {
+        let path = store.join(log);
+        write(&path, "{}\n");
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_modified(at(time)).unwrap();
+    }
+
+    #[test]
+    fn sub_agent_writes_move_their_session_and_project_up() {
+        for agent in [
+            "old/subagents/agent-a.jsonl",
+            "old/subagents/workflows/wf_1/agent-a.jsonl",
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let store = dir.path();
+            write_session(store, "old", "2020-01-01T00:00:00Z");
+            write_session(store, "between", "2020-01-02T00:00:00Z");
+            write_modified(store, agent, "2020-01-03T00:00:00Z");
+
+            let project = Project {
+                path: store.into(),
+                ..project("/a/app")
+            };
+            let sessions = discover_sessions(&project).unwrap();
+            let order: Vec<_> = sessions
+                .iter()
+                .map(|s| (s.id.as_str(), s.last_modified))
+                .collect();
+            assert_eq!(
+                order,
+                [
+                    ("old", at("2020-01-03T00:00:00Z")),
+                    ("between", at("2020-01-02T00:00:00Z")),
+                ],
+                "{agent}"
+            );
+            assert_eq!(
+                compute_project_last_modified(store),
+                at("2020-01-03T00:00:00Z"),
+                "{agent}"
+            );
+        }
+    }
+
+    #[test]
+    fn workflow_journal_is_not_session_activity() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path();
+        write_session(store, "s", "2020-01-01T00:00:00Z");
+        write_modified(
+            store,
+            "s/subagents/workflows/wf_1/journal.jsonl",
+            "2020-01-03T00:00:00Z",
+        );
+        assert_eq!(
+            session_last_modified(&store.join("s.jsonl")),
+            at("2020-01-01T00:00:00Z")
+        );
     }
 
     const SESSION_ID: &str = "37ae5dbf-0000";

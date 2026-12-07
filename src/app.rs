@@ -622,6 +622,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn super_follow_switches_to_a_session_where_only_a_sub_agent_writes() {
+        let store = tempfile::tempdir().unwrap();
+        let followed = project(store.path(), "one", false, 1);
+        let log = |name: &str, day: u8| {
+            let path = followed.path.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let entry = format!("{{\"timestamp\":\"2020-01-0{day}T00:00:00Z\"}}\n");
+            std::fs::write(path, entry).unwrap();
+        };
+        log("one-session.jsonl", 1);
+        log("newer.jsonl", 2);
+        let mut app = app(true, vec![followed.clone()]);
+        assert_eq!(app.selected_session().unwrap().id, "newer");
+
+        log("one-session/subagents/workflows/wf_1/agent-busy.jsonl", 3);
+        app.apply_refresh(Snapshot {
+            projects: Ok(vec![followed.clone()]),
+            sessions: Some((followed.path.clone(), discover_sessions(&followed))),
+            agents: None,
+        });
+
+        assert_eq!(app.selected_session().unwrap().id, "one-session");
+        assert_eq!(app.selected_agent().unwrap().id, "busy");
+    }
+
     /// Draws the conversation and returns the text of each row
     fn draw(app: &mut App) -> Vec<String> {
         let area = Rect::new(0, 0, 60, 40);
