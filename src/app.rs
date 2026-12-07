@@ -5,8 +5,8 @@ use anyhow::Result;
 use tokio::sync::mpsc;
 
 use crate::logs::{
-    Agent, DisplayEntry, Project, Session, Tail, TailBatch, ToolCallResult, discover_agents,
-    discover_projects, discover_sessions, merge_tool_results,
+    Agent, DisplayEntry, Project, Session, Tail, TailBatch, append_entries, discover_agents,
+    discover_projects, discover_sessions,
 };
 use crate::ui::{
     AgentListState, ConversationState, ProjectListState, ProjectRow, SessionListState, Theme,
@@ -286,22 +286,9 @@ impl App {
         }
         self.parse_errors.extend(batch.errors);
 
-        let mut entries = merge_tool_results(batch.entries).into_iter().peekable();
-
-        // A result can arrive in a later batch than the call it belongs to
-        if let Some(DisplayEntry::ToolCall { id, result, .. }) = self.conversation.back_mut()
-            && result.is_none()
-            && let Some(DisplayEntry::ToolResult {
-                content, is_error, ..
-            }) = entries.next_if(|next| {
-                matches!(next, DisplayEntry::ToolResult { tool_use_id, .. } if tool_use_id == id)
-            })
-        {
-            *result = Some(ToolCallResult { content, is_error });
-            self.conversation_state
-                .invalidate_from(self.conversation.len() - 1);
+        if let Some(index) = append_entries(&mut self.conversation, batch.entries) {
+            self.conversation_state.invalidate_from(index);
         }
-        self.conversation.extend(entries);
 
         let excess = self
             .conversation
@@ -471,9 +458,11 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::{buffer::Buffer, layout::Rect, widgets::StatefulWidget};
 
     use super::*;
     use crate::input::handle_key_event;
+    use crate::ui::ConversationView;
 
     /// A project with one session, whose logs are stored under `store`.
     fn project(store: &Path, name: &str, is_temp: bool, age: u64) -> Project {
@@ -631,5 +620,71 @@ mod tests {
             );
             assert_eq!(app.agents.len(), 1);
         }
+    }
+
+    /// Draws the conversation and returns the text of each row
+    fn draw(app: &mut App) -> Vec<String> {
+        let area = Rect::new(0, 0, 60, 40);
+        let mut buf = Buffer::empty(area);
+        ConversationView::new(&app.conversation, false, &app.theme, false, true, false).render(
+            area,
+            &mut buf,
+            &mut app.conversation_state,
+        );
+        buf.content
+            .chunks(area.width as usize)
+            .map(|row| row.iter().map(|cell| cell.symbol()).collect())
+            .collect()
+    }
+
+    fn read(app: &mut App, entries: Vec<DisplayEntry>) {
+        app.apply_batch(Ok(TailBatch {
+            entries,
+            errors: Vec::new(),
+            reset: false,
+        }));
+    }
+
+    #[test]
+    fn results_read_later_are_drawn_under_their_calls() {
+        let call = |id: &str| DisplayEntry::ToolCall {
+            name: format!("Tool-{id}"),
+            input: "{}".into(),
+            id: id.into(),
+            timestamp: None,
+            result: None,
+        };
+        let result = |id: &str| DisplayEntry::ToolResult {
+            tool_use_id: id.into(),
+            content: format!("output-{id}"),
+            is_error: false,
+            timestamp: None,
+        };
+        let mut app = app(false, Vec::new());
+
+        read(
+            &mut app,
+            vec![
+                call("a"),
+                call("b"),
+                DisplayEntry::AssistantText {
+                    text: "meanwhile".into(),
+                    timestamp: None,
+                },
+            ],
+        );
+        // Fills the line cache, which the merge below has to invalidate
+        draw(&mut app);
+        read(&mut app, vec![result("b"), result("a")]);
+
+        assert_eq!(app.conversation.len(), 3);
+        let rows = draw(&mut app);
+        let row = |text: &str| {
+            rows.iter()
+                .position(|r| r.contains(text))
+                .unwrap_or_else(|| panic!("{text} not drawn in {rows:#?}"))
+        };
+        let order = ["Tool-a", "output-a", "Tool-b", "output-b", "meanwhile"].map(row);
+        assert!(order.is_sorted(), "{rows:#?}");
     }
 }

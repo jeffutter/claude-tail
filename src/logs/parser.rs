@@ -1,5 +1,6 @@
 use anyhow::Result;
 use serde_json::error::Category;
+use std::collections::VecDeque;
 use std::io::{Read as _, Seek, SeekFrom};
 use std::path::Path;
 
@@ -414,64 +415,53 @@ fn extract_tool_result_content(content: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// Merge ToolResult entries into their preceding ToolCall entries when they match by ID.
-/// This creates a cleaner display where results appear inline with their commands.
-/// Results that don't immediately follow their call are kept separate.
-pub fn merge_tool_results(mut entries: Vec<DisplayEntry>) -> Vec<DisplayEntry> {
-    let mut result = Vec::with_capacity(entries.len());
-    let mut iter = entries.drain(..);
-    let mut next_entry = iter.next();
+/// Appends `new` to `conversation`, folding each tool result into the call with
+/// the same id, however far back it is. A result with no such call is appended
+/// as its own entry. Returns the lowest index of an entry that gained a result,
+/// which may be one that was already there.
+pub fn append_entries(
+    conversation: &mut VecDeque<DisplayEntry>,
+    new: Vec<DisplayEntry>,
+) -> Option<usize> {
+    let mut first_merged: Option<usize> = None;
 
-    while let Some(entry) = next_entry.take() {
-        match entry {
-            DisplayEntry::ToolCall {
-                id,
-                name,
-                input,
-                timestamp,
-                result: _,
-            } => {
-                // Peek at next entry for a matching ToolResult
-                next_entry = iter.next();
-                let merged_result = if let Some(DisplayEntry::ToolResult {
+    for entry in new {
+        if let DisplayEntry::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+            timestamp,
+        } = entry
+        {
+            // Calls are normally a few entries back, so search from the end
+            let call = (!tool_use_id.is_empty())
+                .then(|| {
+                    conversation.iter().rposition(|e| {
+                        matches!(e, DisplayEntry::ToolCall { id, result: None, .. } if *id == tool_use_id)
+                    })
+                })
+                .flatten();
+
+            match call {
+                Some(index) => {
+                    if let DisplayEntry::ToolCall { result, .. } = &mut conversation[index] {
+                        *result = Some(ToolCallResult { content, is_error });
+                    }
+                    first_merged = Some(first_merged.map_or(index, |first| first.min(index)));
+                }
+                None => conversation.push_back(DisplayEntry::ToolResult {
                     tool_use_id,
                     content,
                     is_error,
-                    ..
-                }) = &next_entry
-                {
-                    if tool_use_id == &id {
-                        // Consume the result entry by extracting its data
-                        // (content must be cloned since we're peeking at next_entry)
-                        let consumed_result = Some(ToolCallResult {
-                            content: content.clone(),
-                            is_error: *is_error,
-                        });
-                        next_entry = iter.next(); // Skip the consumed result
-                        consumed_result
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-
-                result.push(DisplayEntry::ToolCall {
-                    id,
-                    name,
-                    input,
                     timestamp,
-                    result: merged_result,
-                });
+                }),
             }
-            other => {
-                result.push(other);
-                next_entry = iter.next();
-            }
+        } else {
+            conversation.push_back(entry);
         }
     }
 
-    result
+    first_merged
 }
 
 #[cfg(test)]
@@ -951,61 +941,65 @@ mod tests {
         assert_eq!(result.errors.len(), 0);
     }
 
-    // ── Bonus: merge_tool_results ─────────────────────────────────────────────
+    // ── Bonus: append_entries ─────────────────────────────────────────────────
 
-    #[test]
-    fn test_merge_tool_results_matching_ids() {
-        let entries = vec![
-            DisplayEntry::ToolCall {
-                name: "Bash".to_string(),
-                input: "{}".to_string(),
-                id: "tool-1".to_string(),
-                timestamp: None,
-                result: None,
-            },
-            DisplayEntry::ToolResult {
-                tool_use_id: "tool-1".to_string(),
-                content: "output".to_string(),
-                is_error: false,
-                timestamp: None,
-            },
-        ];
-        let merged = merge_tool_results(entries);
-        assert_eq!(merged.len(), 1);
-        match &merged[0] {
-            DisplayEntry::ToolCall { result, .. } => {
-                assert!(result.is_some());
-                assert_eq!(result.as_ref().unwrap().content, "output");
-                assert!(!result.as_ref().unwrap().is_error);
-            }
-            _ => panic!("expected ToolCall"),
+    fn call(id: &str) -> DisplayEntry {
+        DisplayEntry::ToolCall {
+            name: "Bash".to_string(),
+            input: "{}".to_string(),
+            id: id.to_string(),
+            timestamp: None,
+            result: None,
+        }
+    }
+
+    fn result_for(id: &str, content: &str) -> DisplayEntry {
+        DisplayEntry::ToolResult {
+            tool_use_id: id.to_string(),
+            content: content.to_string(),
+            is_error: false,
+            timestamp: None,
+        }
+    }
+
+    /// The content merged into the call at `index`
+    fn merged(conversation: &VecDeque<DisplayEntry>, index: usize) -> Option<&str> {
+        match &conversation[index] {
+            DisplayEntry::ToolCall { result, .. } => result.as_ref().map(|r| r.content.as_str()),
+            other => panic!("expected ToolCall, got {other:?}"),
         }
     }
 
     #[test]
-    fn test_merge_tool_results_non_matching_ids() {
-        let entries = vec![
-            DisplayEntry::ToolCall {
-                name: "Bash".to_string(),
-                input: "{}".to_string(),
-                id: "tool-1".to_string(),
-                timestamp: None,
-                result: None,
-            },
-            DisplayEntry::ToolResult {
-                tool_use_id: "tool-OTHER".to_string(),
-                content: "output".to_string(),
-                is_error: false,
-                timestamp: None,
-            },
-        ];
-        let merged = merge_tool_results(entries);
-        // Non-matching: both entries kept separate
-        assert_eq!(merged.len(), 2);
-        match &merged[0] {
-            DisplayEntry::ToolCall { result, .. } => assert!(result.is_none()),
-            _ => panic!("expected ToolCall"),
-        }
+    fn test_append_entries_matching_ids() {
+        let mut conversation = VecDeque::new();
+        let first = append_entries(
+            &mut conversation,
+            vec![call("tool-1"), result_for("tool-1", "output")],
+        );
+        assert_eq!(first, Some(0));
+        assert_eq!(conversation.len(), 1);
+        assert_eq!(merged(&conversation, 0), Some("output"));
+    }
+
+    #[test]
+    fn test_append_entries_unmatched_result_stays_separate() {
+        let mut conversation = VecDeque::new();
+        let first = append_entries(
+            &mut conversation,
+            vec![
+                call("tool-1"),
+                result_for("tool-OTHER", "output"),
+                call(""),
+                result_for("", "anonymous"),
+            ],
+        );
+        assert_eq!(first, None);
+        assert_eq!(conversation.len(), 4);
+        assert_eq!(merged(&conversation, 0), None);
+        assert_eq!(merged(&conversation, 2), None);
+        assert!(matches!(conversation[1], DisplayEntry::ToolResult { .. }));
+        assert!(matches!(conversation[3], DisplayEntry::ToolResult { .. }));
     }
 
     #[test]
@@ -1024,33 +1018,38 @@ mod tests {
     }
 
     #[test]
-    fn test_merge_tool_results_intervening_entry() {
-        // A ToolResult that doesn't immediately follow its ToolCall is NOT merged
-        let entries = vec![
-            DisplayEntry::ToolCall {
-                name: "Bash".to_string(),
-                input: "{}".to_string(),
-                id: "tool-1".to_string(),
-                timestamp: None,
-                result: None,
-            },
-            DisplayEntry::AssistantText {
-                text: "thinking...".to_string(),
-                timestamp: None,
-            },
-            DisplayEntry::ToolResult {
-                tool_use_id: "tool-1".to_string(),
-                content: "output".to_string(),
-                is_error: false,
-                timestamp: None,
-            },
-        ];
-        let merged = merge_tool_results(entries);
-        // All three entries kept separate; ToolCall has no merged result
-        assert_eq!(merged.len(), 3);
-        match &merged[0] {
-            DisplayEntry::ToolCall { result, .. } => assert!(result.is_none()),
-            _ => panic!("expected ToolCall"),
-        }
+    fn test_append_entries_intervening_entry() {
+        let mut conversation = VecDeque::new();
+        append_entries(
+            &mut conversation,
+            vec![
+                call("tool-1"),
+                DisplayEntry::AssistantText {
+                    text: "thinking...".to_string(),
+                    timestamp: None,
+                },
+                result_for("tool-1", "output"),
+            ],
+        );
+        assert_eq!(conversation.len(), 2);
+        assert_eq!(merged(&conversation, 0), Some("output"));
+    }
+
+    #[test]
+    fn test_append_entries_parallel_calls() {
+        let mut conversation = VecDeque::new();
+        let first = append_entries(
+            &mut conversation,
+            vec![
+                call("a"),
+                call("b"),
+                result_for("b", "from b"),
+                result_for("a", "from a"),
+            ],
+        );
+        assert_eq!(first, Some(0));
+        assert_eq!(conversation.len(), 2);
+        assert_eq!(merged(&conversation, 0), Some("from a"));
+        assert_eq!(merged(&conversation, 1), Some("from b"));
     }
 }

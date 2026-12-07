@@ -1,6 +1,7 @@
+use std::collections::VecDeque;
 use std::io::Write as _;
 
-use claude_tail::logs::parser::{merge_tool_results, parse_jsonl_file, parse_jsonl_from_position};
+use claude_tail::logs::parser::{append_entries, parse_jsonl_file, parse_jsonl_from_position};
 use tempfile::NamedTempFile;
 
 // ── Data generators ───────────────────────────────────────────────────────────
@@ -133,7 +134,11 @@ fn tool_merge(bencher: divan::Bencher, n: usize) {
     // Use with_inputs so the Vec clone happens in divan's setup phase, outside the timed region.
     bencher
         .with_inputs(|| parsed.entries.clone())
-        .bench_values(merge_tool_results);
+        .bench_values(|entries| {
+            let mut conversation = VecDeque::new();
+            append_entries(&mut conversation, entries);
+            conversation
+        });
 }
 
 fn main() {

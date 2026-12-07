@@ -93,7 +93,7 @@ pub struct ToolResultBlock {
     pub text: Option<String>,
 }
 
-/// Embedded result for a tool call (merged from a subsequent ToolResult entry)
+/// Embedded result for a tool call (merged from a later ToolResult entry)
 #[derive(Debug, Clone)]
 pub struct ToolCallResult {
     pub content: String,
@@ -115,7 +115,7 @@ pub enum DisplayEntry {
         input: String,
         id: String,
         timestamp: Option<DateTime<Utc>>,
-        /// Result merged from a following ToolResult entry
+        /// Result of the ToolResult entry with this id, which may be read later
         result: Option<ToolCallResult>,
     },
     ToolResult {
