@@ -8,6 +8,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::styles::Theme;
+use super::text;
 use crate::logs::Session;
 
 pub struct SessionList<'a> {
@@ -74,8 +75,15 @@ impl<'a> StatefulWidget for SessionList<'a> {
                 };
 
                 // Build multi-span line with right-aligned timestamp
-                let label = format!("{}{}", prefix, session.display_name_without_timestamp());
                 let timestamp = format!("({})", session.timestamp_str());
+                // Prefix, timestamp and a space between them are always shown
+                let room = (available_width as usize)
+                    .saturating_sub(prefix.width() + timestamp.width() + 1);
+                let label = format!(
+                    "{}{}",
+                    prefix,
+                    text::truncate_end(&session.display_name_without_timestamp(), room)
+                );
 
                 let label_width = label.width();
                 let timestamp_width = timestamp.width();

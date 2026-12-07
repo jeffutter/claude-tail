@@ -1,4 +1,6 @@
 use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -31,69 +33,29 @@ impl Project {
 
     /// Returns an abbreviated path like `~/s/c/my-project`
     pub fn abbreviated_path(&self) -> String {
-        let path_str = self.original_path.to_string_lossy();
+        let relative =
+            match dirs::home_dir().and_then(|home| self.original_path.strip_prefix(home).ok()) {
+                Some(rest) if rest.as_os_str().is_empty() => "~".to_string(),
+                Some(rest) => format!("~/{}", rest.to_string_lossy()),
+                None => self.original_path.to_string_lossy().into_owned(),
+            };
 
-        let home = dirs::home_dir();
-        let home_str = home
-            .as_ref()
-            .map(|h| h.to_string_lossy().to_string())
-            .unwrap_or_default();
-
-        // Make path relative to home
-        let relative_path = if !home_str.is_empty() && path_str.starts_with(&home_str) {
-            // Direct match - path starts with home directory
-            format!("~{}", &path_str[home_str.len()..])
-        } else if !home_str.is_empty()
-            && (path_str.starts_with("/Users/") || path_str.starts_with("/home/"))
-        {
-            // Home directory might be split due to encoding (e.g., jeffery.utter -> jeffery/utter)
-            // Count components in actual home, then skip that many "encoded" components
-            // accounting for dots that became extra path separators
-            let home_parts: Vec<&str> = home_str.split('/').filter(|s| !s.is_empty()).collect();
-            let path_parts: Vec<&str> = path_str.split('/').filter(|s| !s.is_empty()).collect();
-
-            // Count how many dots are in the home path (each becomes an extra separator when encoded)
-            let extra_separators: usize = home_parts.iter().map(|p| p.matches('.').count()).sum();
-            let home_encoded_components = home_parts.len() + extra_separators;
-
-            // Skip that many components from the path
-            if path_parts.len() > home_encoded_components {
-                let remaining: Vec<&str> = path_parts
-                    .into_iter()
-                    .skip(home_encoded_components)
-                    .collect();
-                format!("~/{}", remaining.join("/"))
-            } else {
-                "~".to_string()
-            }
-        } else {
-            path_str.to_string()
-        };
-
-        // Abbreviate intermediate components (keep first ~ and last component full)
-        let parts: Vec<&str> = relative_path.split('/').collect();
-        if parts.len() <= 2 {
-            return relative_path;
-        }
-
-        let abbreviated: Vec<String> = parts
+        let parts: Vec<&str> = relative.split('/').collect();
+        let last = parts.len() - 1;
+        parts
             .iter()
             .enumerate()
             .map(|(i, part)| {
-                if i == 0 || i == parts.len() - 1 || part.is_empty() {
-                    // Keep ~ (first), last component, and empty parts as-is
+                if i == 0 || i == last {
                     part.to_string()
                 } else {
-                    // Abbreviate intermediate components
-                    part.chars()
-                        .next()
-                        .map(|c| c.to_string())
-                        .unwrap_or_default()
+                    // `.herdr` stays recognisable as `.h` rather than `.`
+                    let keep = if part.starts_with('.') { 2 } else { 1 };
+                    part.chars().take(keep).collect()
                 }
             })
-            .collect();
-
-        abbreviated.join("/")
+            .collect::<Vec<_>>()
+            .join("/")
     }
 }
 
@@ -110,8 +72,6 @@ pub struct Session {
 #[serde(rename_all = "camelCase")]
 struct SessionsIndex {
     #[serde(default)]
-    original_path: Option<String>,
-    #[serde(default)]
     entries: Vec<SessionIndexEntry>,
 }
 
@@ -127,65 +87,47 @@ pub fn get_claude_projects_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".claude").join("projects"))
 }
 
-/// Extracts the timestamp of the last entry in a JSONL file.
+/// Time of the newest timestamped entry in a JSONL file, falling back to the
+/// file's modification time.
 ///
-/// Reads the tail of the file and parses the `timestamp` field from the last non-empty line.
-/// This provides accurate sorting based on actual activity rather than file system metadata.
-///
-/// # Performance
-/// Reads only the last 8KB of the file to avoid loading large files into memory.
-/// This is sufficient to find the last JSONL entry in most cases.
-///
-/// # Fallback
-/// Returns file modification time if:
-/// - File cannot be read
-/// - No non-empty lines exist in the tail
-/// - JSON parsing fails
-/// - Timestamp field is missing or invalid
+/// Only the tail is read. Many trailing entries carry no timestamp and a single
+/// entry can be far larger than the first window, so the window grows until one
+/// is found.
 fn get_last_jsonl_timestamp(path: &Path) -> SystemTime {
-    use std::fs::File;
-    use std::io::{BufRead, BufReader, Seek, SeekFrom};
-
-    // Try to read from the end of the file
-    if let Ok(mut file) = File::open(path) {
-        // Seek to end and work backwards
-        if let Ok(file_len) = file.seek(SeekFrom::End(0)) {
-            // Read last ~8KB (enough for several JSONL entries)
-            let read_size = std::cmp::min(file_len, 8192);
-            if file.seek(SeekFrom::End(-(read_size as i64))).is_ok() {
-                let reader = BufReader::new(file);
-
-                // Collect lines from the tail
-                let lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
-
-                // Find last non-empty line
-                if let Some(last_line) = lines.iter().rev().find(|l| !l.trim().is_empty()) {
-                    // Try to parse as a minimal JSON object with just the timestamp field
-                    #[derive(Deserialize)]
-                    struct TimestampOnly {
-                        timestamp: Option<DateTime<Utc>>,
-                    }
-
-                    if let Ok(entry) = serde_json::from_str::<TimestampOnly>(last_line) {
-                        // Extract timestamp and convert to SystemTime
-                        if let Some(timestamp) = entry.timestamp {
-                            // Convert DateTime<Utc> to SystemTime
-                            let duration_since_epoch =
-                                timestamp.signed_duration_since(DateTime::UNIX_EPOCH);
-                            if let Ok(std_duration) = duration_since_epoch.to_std() {
-                                return SystemTime::UNIX_EPOCH + std_duration;
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    #[derive(Deserialize)]
+    struct TimestampOnly {
+        timestamp: Option<DateTime<Utc>>,
     }
 
-    // Fallback to file mtime
-    std::fs::metadata(path)
-        .and_then(|m| m.modified())
-        .unwrap_or(SystemTime::UNIX_EPOCH)
+    let find = || -> Option<SystemTime> {
+        let mut file = File::open(path).ok()?;
+        let len = file.metadata().ok()?.len();
+        for window in [8 * 1024, 128 * 1024, 2 * 1024 * 1024] {
+            file.seek(SeekFrom::Start(len.saturating_sub(window)))
+                .ok()?;
+            let mut tail = Vec::new();
+            (&mut file).take(window).read_to_end(&mut tail).ok()?;
+
+            let found = tail.rsplit(|b| *b == b'\n').find_map(|line| {
+                serde_json::from_slice::<TimestampOnly>(line)
+                    .ok()?
+                    .timestamp
+            });
+            if let Some(timestamp) = found {
+                return Some(timestamp.into());
+            }
+            if window >= len {
+                break;
+            }
+        }
+        None
+    };
+
+    find().unwrap_or_else(|| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH)
+    })
 }
 
 /// Computes the last modified time for a project by finding the most recent
@@ -238,13 +180,10 @@ pub fn discover_projects() -> Result<Vec<Project>> {
                 .unwrap_or("")
                 .to_string();
 
-            // Try to get the original path from sessions-index.json
-            let sessions_index_path = path.join("sessions-index.json");
-            let original_path = load_original_path(&sessions_index_path).unwrap_or_else(|| {
-                // Fallback to decoding if sessions-index.json doesn't have it
-                let (_, decoded) = decode_project_path(&encoded_path);
-                decoded
-            });
+            // The directory name is lossy (`/`, `.`, `_` and `-` all become `-`),
+            // so decoding it is only the last resort.
+            let original_path = read_original_path(&path, &encoded_path)
+                .unwrap_or_else(|| PathBuf::from(encoded_path.replace('-', "/")));
 
             let name = original_path
                 .file_name()
@@ -270,28 +209,54 @@ pub fn discover_projects() -> Result<Vec<Project>> {
     Ok(projects)
 }
 
-/// Loads the original path from sessions-index.json if available
-fn load_original_path(sessions_index_path: &Path) -> Option<PathBuf> {
-    let content = std::fs::read_to_string(sessions_index_path).ok()?;
-    let index: SessionsIndex = serde_json::from_str(&content).ok()?;
-    index.original_path.map(PathBuf::from)
+/// How Claude Code derives a project directory name from a working directory.
+fn encode_project_path(path: &str) -> String {
+    path.chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+        .collect()
 }
 
-/// Decodes the encoded project path and returns (name, original_path)
-fn decode_project_path(encoded: &str) -> (String, PathBuf) {
-    // Claude encodes paths like "-Users-username-src-project"
-    // The leading dash represents the root /
-    let path_str = encoded.replace('-', "/");
-    let original_path = PathBuf::from(&path_str);
+/// Reads the working directory recorded in the project's logs.
+///
+/// A session can change directory part way through, so prefer a `cwd` that
+/// encodes to this project's directory name over whichever comes first.
+fn read_original_path(project_dir: &Path, encoded: &str) -> Option<PathBuf> {
+    const SCAN_LIMIT: u64 = 2 * 1024 * 1024;
 
-    // Extract just the last component as the display name
-    let name = original_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(encoded)
-        .to_string();
+    #[derive(Deserialize)]
+    struct CwdOnly {
+        cwd: Option<String>,
+    }
 
-    (name, original_path)
+    let mut first = None;
+    for entry in std::fs::read_dir(project_dir).ok()?.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(file) = File::open(&path) else {
+            continue;
+        };
+        for line in BufReader::new(file.take(SCAN_LIMIT))
+            .lines()
+            .map_while(Result::ok)
+        {
+            if !line.contains("\"cwd\"") {
+                continue;
+            }
+            let Some(cwd) = serde_json::from_str::<CwdOnly>(&line)
+                .ok()
+                .and_then(|l| l.cwd)
+            else {
+                continue;
+            };
+            if encode_project_path(&cwd) == encoded {
+                return Some(cwd.into());
+            }
+            first.get_or_insert_with(|| PathBuf::from(cwd));
+        }
+    }
+    first
 }
 
 pub fn discover_sessions(project: &Project) -> Result<Vec<Session>> {
@@ -404,92 +369,209 @@ impl Session {
     }
 }
 
-/// Discovers all agents for a session.
-/// Returns a list with "Main" agent first, followed by sub-agents sorted by most recent activity.
+/// Discovers all agents for a session: the main log, directly spawned
+/// sub-agents (`{session}/subagents/`) and dynamic workflow agents
+/// (`{session}/subagents/workflows/{run}/`).
+///
+/// "Main" comes first, then everything else by most recent activity.
 pub fn discover_agents(session: &Session) -> Result<Vec<Agent>> {
-    let mut agents = Vec::new();
-
-    // Always include the main agent from the session's log file
-    let main_modified = get_last_jsonl_timestamp(&session.log_path);
-
-    agents.push(Agent {
+    let mut agents = vec![Agent {
         id: "main".to_string(),
         display_name: "Main".to_string(),
         log_path: session.log_path.clone(),
-        last_modified: main_modified,
+        last_modified: get_last_jsonl_timestamp(&session.log_path),
         is_main: true,
-    });
+    }];
 
-    // Check for subagents directory: {session_id}/subagents/
-    let subagents_dir = session.project_path.join(&session.id).join("subagents");
+    let session_dir = session.project_path.join(&session.id);
+    let subagents_dir = session_dir.join("subagents");
+    collect_agents(&subagents_dir, None, &mut agents);
 
-    if subagents_dir.is_dir() {
-        for entry in std::fs::read_dir(&subagents_dir)? {
-            let entry = entry?;
-            let path = entry.path();
-
-            // Look for agent-*.jsonl files
-            if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
-                && let Some(filename) = path.file_stem().and_then(|s| s.to_str())
-                && let Some(agent_info) = parse_agent_filename(filename)
-            {
-                let modified = get_last_jsonl_timestamp(&path);
-
-                agents.push(Agent {
-                    id: agent_info.id,
-                    display_name: agent_info.display_name,
-                    log_path: path,
-                    last_modified: modified,
-                    is_main: false,
-                });
-            }
+    if let Ok(runs) = std::fs::read_dir(subagents_dir.join("workflows")) {
+        let scripts = script_names(&session_dir.join("workflows").join("scripts"));
+        for run in runs.flatten() {
+            let run_id = run.file_name().to_string_lossy().into_owned();
+            // Scripts are saved as `{workflow name}-{run id}.js`
+            let suffix = format!("-{run_id}.js");
+            let workflow = scripts
+                .iter()
+                .find_map(|s| s.strip_suffix(&suffix))
+                .unwrap_or(&run_id);
+            collect_agents(&run.path(), Some(workflow), &mut agents);
         }
     }
 
-    // Sort: Main first (already at index 0), then sub-agents by last_modified (newest first)
-    if agents.len() > 1 {
-        agents[1..].sort_by_key(|a| std::cmp::Reverse(a.last_modified));
-    }
-
+    agents[1..].sort_by_key(|a| std::cmp::Reverse(a.last_modified));
     Ok(agents)
 }
 
-struct AgentInfo {
-    id: String,
-    display_name: String,
+fn script_names(dir: &Path) -> Vec<String> {
+    std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect()
 }
 
-/// Parses agent filename to extract ID and display name.
-/// Supports formats like:
-/// - "agent-a356e17" -> id: "a356e17", display: "a356e17"
-/// - "agent-Explore-a356e17" -> id: "a356e17", display: "Explore"
-fn parse_agent_filename(filename: &str) -> Option<AgentInfo> {
-    if !filename.starts_with("agent-") {
-        return None;
-    }
+/// The `agent-{id}.meta.json` Claude Code writes next to an agent's log.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMeta {
+    agent_type: Option<String>,
+    description: Option<String>,
+    workflow_phase: Option<String>,
+}
 
-    let rest = &filename[6..]; // Skip "agent-"
+/// Appends the `agent-*.jsonl` logs found directly in `dir`.
+fn collect_agents(dir: &Path, workflow: Option<&str>, agents: &mut Vec<Agent>) {
+    let found: Vec<(PathBuf, String, AgentMeta)> = std::fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|entry| {
+            let path = entry.path();
+            if path.extension()? != "jsonl" {
+                return None;
+            }
+            let id = path
+                .file_stem()?
+                .to_str()?
+                .strip_prefix("agent-")?
+                .to_string();
+            let meta = std::fs::read(path.with_extension("meta.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            Some((path, id, meta))
+        })
+        .collect();
 
-    // Check if there's a type prefix (e.g., "Explore-a356e17")
-    if let Some(dash_pos) = rest.rfind('-') {
-        let potential_type = &rest[..dash_pos];
-        let id = &rest[dash_pos + 1..];
-
-        // If the prefix looks like a type (contains letters and isn't just the ID)
-        if !potential_type.is_empty()
-            && potential_type.chars().any(|c| c.is_alphabetic())
-            && !id.is_empty()
-        {
-            return Some(AgentInfo {
-                id: id.to_string(),
-                display_name: potential_type.to_string(),
-            });
+    // Workflows that don't label their agents get the start of the prompt as a
+    // description, identical across agents. Only show ones that tell them apart.
+    let mut uses: HashMap<&str, usize> = HashMap::new();
+    for (_, _, meta) in &found {
+        if let Some(description) = &meta.description {
+            *uses.entry(description).or_default() += 1;
         }
     }
 
-    // No type prefix, just "agent-{id}"
-    Some(AgentInfo {
-        id: rest.to_string(),
-        display_name: rest.to_string(),
-    })
+    for (path, id, meta) in &found {
+        let description = meta.description.as_deref();
+        let display_name = match workflow {
+            Some(workflow) => {
+                let phase = meta.workflow_phase.as_deref().unwrap_or("agent");
+                match description.filter(|d| uses[d] == 1) {
+                    Some(description) => format!("{workflow}/{phase}: {description}"),
+                    None => format!("{workflow}/{phase}"),
+                }
+            }
+            None => match (description, &meta.agent_type) {
+                (Some(description), _) => description.to_string(),
+                (None, Some(agent_type)) => {
+                    format!("{agent_type} {}", id.chars().take(7).collect::<String>())
+                }
+                (None, None) => id.clone(),
+            },
+        };
+
+        agents.push(Agent {
+            id: id.clone(),
+            display_name,
+            log_path: path.clone(),
+            last_modified: get_last_jsonl_timestamp(path),
+            is_main: false,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write(path: &Path, content: &str) {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
+
+    #[test]
+    fn discovers_direct_and_workflow_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let log = root.join("s1.jsonl");
+        write(&log, "{}\n");
+        let sub = root.join("s1/subagents");
+        write(&sub.join("agent-direct.jsonl"), "{}\n");
+        write(
+            &sub.join("agent-direct.meta.json"),
+            r#"{"agentType":"Explore","description":"Find the thing"}"#,
+        );
+        let run = sub.join("workflows/wf_1-abc");
+        write(&run.join("journal.jsonl"), "{}\n");
+        for (id, phase, description) in [
+            ("a", "Plan", "same prompt"),
+            ("b", "Execute", "same prompt"),
+            ("c", "Review", "check the parser"),
+        ] {
+            write(&run.join(format!("agent-{id}.jsonl")), "{}\n");
+            write(
+                &run.join(format!("agent-{id}.meta.json")),
+                &format!(r#"{{"workflowPhase":"{phase}","description":"{description}"}}"#),
+            );
+        }
+        write(&root.join("s1/workflows/scripts/my-loop-wf_1-abc.js"), "");
+
+        let session = Session {
+            id: "s1".into(),
+            project_path: root.into(),
+            log_path: log,
+            summary: None,
+            last_modified: SystemTime::UNIX_EPOCH,
+        };
+        let mut names: Vec<String> = discover_agents(&session)
+            .unwrap()
+            .into_iter()
+            .map(|a| a.display_name)
+            .collect();
+        assert_eq!(names[0], "Main");
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "Find the thing",
+                "Main",
+                "my-loop/Execute",
+                "my-loop/Plan",
+                "my-loop/Review: check the parser",
+            ]
+        );
+    }
+
+    #[test]
+    fn original_path_comes_from_cwd_not_the_directory_name() {
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            &dir.path().join("s.jsonl"),
+            "{\"cwd\":\"/elsewhere\"}\n{\"cwd\":\"/u/.cfg/my-app\"}\n",
+        );
+        assert_eq!(
+            read_original_path(dir.path(), "-u--cfg-my-app"),
+            Some(PathBuf::from("/u/.cfg/my-app"))
+        );
+    }
+
+    #[test]
+    fn last_timestamp_skips_large_and_untimestamped_entries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("s.jsonl");
+        let padding = "é".repeat(20_000);
+        write(
+            &path,
+            &format!(
+                "{{\"timestamp\":\"2020-01-02T03:04:05Z\"}}\n{{\"type\":\"x\",\"p\":\"{padding}\"}}\n"
+            ),
+        );
+        let expected: DateTime<Utc> = "2020-01-02T03:04:05Z".parse().unwrap();
+        assert_eq!(get_last_jsonl_timestamp(&path), SystemTime::from(expected));
+    }
 }

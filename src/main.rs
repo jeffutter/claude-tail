@@ -6,23 +6,19 @@ mod logs;
 mod themes;
 mod ui;
 
-use std::io;
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::Parser;
-use crossterm::{
-    event::{self, DisableMouseCapture, EnableMouseCapture, Event},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{self, Event, KeyEventKind};
 use ratatui::{
-    Frame, Terminal,
-    backend::CrosstermBackend,
+    DefaultTerminal, Frame,
     layout::Rect,
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Paragraph, StatefulWidget},
 };
+
+use tokio::sync::mpsc;
 
 use app::App;
 use input::{Action, handle_key_event};
@@ -78,50 +74,35 @@ async fn main() -> Result<()> {
     // Load theme
     let theme = themes::load_theme(&args.theme)?;
 
-    // Setup terminal
-    enable_raw_mode()?;
-    let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen, EnableMouseCapture)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
+    let mut app = App::new(theme, args.super_follow);
 
-    // Create app state
-    let mut app = App::new(theme, args.super_follow)?;
-
-    // Run main loop
+    // `init` also restores the terminal if anything panics. Mouse capture is
+    // left off: nothing uses it, and it keeps native text selection working.
+    let mut terminal = ratatui::try_init()?;
     let result = run_app(&mut terminal, &mut app).await;
+    ratatui::restore();
 
-    // Restore terminal
-    disable_raw_mode()?;
-    execute!(
-        terminal.backend_mut(),
-        LeaveAlternateScreen,
-        DisableMouseCapture
-    )?;
-    terminal.show_cursor()?;
-
-    if let Err(e) = result {
-        eprintln!("Error: {}", e);
-    }
-
-    Ok(())
+    result
 }
 
-async fn run_app<B: ratatui::backend::Backend>(
-    terminal: &mut Terminal<B>,
-    app: &mut App,
-) -> Result<()>
-where
-    B::Error: Send + Sync + 'static,
-{
+async fn run_app(terminal: &mut DefaultTerminal, app: &mut App) -> Result<()> {
+    // Reading on its own thread means input is never waiting on a timer
+    let (input_tx, mut input_rx) = mpsc::unbounded_channel();
+    std::thread::spawn(move || {
+        while let Ok(event) = event::read() {
+            if input_tx.send(event).is_err() {
+                break;
+            }
+        }
+    });
+
     let mut list_refresh_interval = tokio::time::interval(Duration::from_secs(5));
     // Don't let missed ticks accumulate
     list_refresh_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let loop_start = std::time::Instant::now();
+        app.sync();
 
-        // Draw UI
         let draw_start = std::time::Instant::now();
         terminal.draw(|frame| draw(frame, app))?;
         let draw_elapsed = draw_start.elapsed();
@@ -129,63 +110,29 @@ where
             tracing::warn!("Slow rendering: {:?}", draw_elapsed);
         }
 
-        // Handle events with timeout for file watching
-        // Use biased to prioritize keyboard input over file events
         tokio::select! {
             biased;
-            // Poll for keyboard events
-            _ = tokio::time::sleep(Duration::from_millis(100)) => {
-                if event::poll(Duration::from_millis(0))?
-                    && let Event::Key(key) = event::read()? {
-                        match handle_key_event(app, key) {
-                            Action::Quit => return Ok(()),
-                            Action::Redraw => continue,
-                            Action::None => {}
+
+            event = input_rx.recv() => {
+                // Handle everything queued before drawing again, so a held key
+                // loads only the conversation it ends up on
+                let mut next = Some(event.context("terminal input closed")?);
+                while let Some(event) = next {
+                    if let Event::Key(key) = event
+                        && key.kind != KeyEventKind::Release
+                    {
+                        if let Action::Quit = handle_key_event(app, key) {
+                            return Ok(());
                         }
+                        app.sync_lists();
                     }
-            }
-
-            // Watch for file changes
-            event = app.watcher.next_event() => {
-                if let Some(logs::WatcherEvent::FileModified(_)) = event {
-                    app.refresh_conversation();
+                    next = input_rx.try_recv().ok();
                 }
             }
 
-            // Handle async parse completion
-            Some(msg) = app.parse_rx.recv() => {
-                match msg {
-                    app::ParseMessage::Complete { path, result } => {
-                        app.handle_parse_complete(path, result);
-                    }
-                }
-            }
+            _ = app.wait_for_update() => {}
 
-            // Handle async discovery completion
-            Some(msg) = app.discovery_rx.recv() => {
-                match msg {
-                    app::DiscoveryMessage::ProjectsDiscovered(result) => {
-                        app.handle_projects_discovered(result);
-                        app.auto_switch_to_most_recent();
-                    }
-                    app::DiscoveryMessage::SessionsDiscovered { project_path, result } => {
-                        app.handle_sessions_discovered(project_path, result);
-                        app.auto_switch_to_most_recent();
-                    }
-                }
-            }
-
-            // Periodically refresh projects and sessions lists
-            _ = list_refresh_interval.tick() => {
-                app.refresh_projects();
-                app.refresh_sessions();
-                // Note: auto_switch will be called when discovery completes
-            }
-        }
-
-        let loop_elapsed = loop_start.elapsed();
-        if loop_elapsed.as_millis() > 200 {
-            tracing::warn!("Slow event loop: {:?}", loop_elapsed);
+            _ = list_refresh_interval.tick() => app.request_refresh(),
         }
     }
 }
@@ -272,7 +219,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
         &app.theme,
         app.show_thinking,
         app.expand_tools,
-        app.is_parsing,
+        app.is_loading,
     );
     StatefulWidget::render(
         conversation_view,
@@ -383,7 +330,8 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
     let x = (area.width.saturating_sub(help_width)) / 2;
     let y = (area.height.saturating_sub(help_height)) / 2;
 
-    let help_area = Rect::new(x, y, help_width, help_height);
+    // Rendering outside the buffer panics on a small terminal
+    let help_area = Rect::new(x, y, help_width, help_height).intersection(area);
 
     // Clear the area
     frame.render_widget(Clear, help_area);

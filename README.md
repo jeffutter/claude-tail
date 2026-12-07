@@ -13,8 +13,8 @@ Claude Code stores conversation history as JSONL files in `~/.claude/projects/`.
 ## Features
 
 - **Four-pane navigation**: Projects → Sessions → Agents → Conversation
-- **Sub-agent support**: View main agent and spawned sub-agents separately
-- **Real-time updates**: File watcher detects new messages as they arrive
+- **Sub-agent support**: View main agent, spawned sub-agents and dynamic workflow agents separately
+- **Real-time updates**: New messages appear as they are written
 - **Collapsible content**: Toggle thinking blocks and tool call details
 - **Vim-style keys**: `j`/`k` navigation, `g`/`G` jump, `Ctrl-D`/`Ctrl-U` scroll
 - **Themes**: Six built-in Base16 themes; add custom themes via YAML

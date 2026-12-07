@@ -1,7 +1,7 @@
 use anyhow::Result;
 use serde_json::error::Category;
 use std::io::{Read as _, Seek, SeekFrom};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::types::{
     ContentBlock, ContentValue, DisplayEntry, LogEntry, ToolCallResult, ToolResultContent,
@@ -17,18 +17,23 @@ pub struct ParseResult {
 }
 
 pub fn parse_jsonl_file(path: &Path) -> Result<ParseResult> {
-    let mut file = std::fs::File::open(path)?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)?;
-    parse_stream_content(&content, 0)
+    parse_jsonl_from_position(path, 0)
 }
 
 pub fn parse_jsonl_from_position(path: &Path, position: u64) -> Result<ParseResult> {
     let mut file = std::fs::File::open(path)?;
     file.seek(SeekFrom::Start(position))?;
-    let mut content = String::new();
-    file.read_to_string(&mut content)?;
-    parse_stream_content(&content, position)
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+
+    // A file that is still being written can end in the middle of a multi-byte
+    // character. Leave that tail for the next read.
+    let content = match std::str::from_utf8(&bytes) {
+        Ok(content) => content,
+        Err(e) if e.error_len().is_none() => std::str::from_utf8(&bytes[..e.valid_up_to()])?,
+        Err(e) => return Err(e.into()),
+    };
+    parse_stream_content(content, position)
 }
 
 fn parse_stream_content(content: &str, base_position: u64) -> Result<ParseResult> {
@@ -94,20 +99,6 @@ fn parse_stream_content(content: &str, base_position: u64) -> Result<ParseResult
         errors,
         bytes_read: base_position + last_valid_position as u64,
     })
-}
-
-/// Async version of parse_jsonl_file that runs parsing on a background thread
-pub async fn parse_jsonl_file_async(path: PathBuf) -> Result<ParseResult> {
-    tokio::task::spawn_blocking(move || parse_jsonl_file(&path))
-        .await
-        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
-}
-
-/// Async version of parse_jsonl_from_position that runs parsing on a background thread
-pub async fn parse_jsonl_from_position_async(path: PathBuf, position: u64) -> Result<ParseResult> {
-    tokio::task::spawn_blocking(move || parse_jsonl_from_position(&path, position))
-        .await
-        .map_err(|e| anyhow::anyhow!("Task join error: {}", e))?
 }
 
 fn convert_log_entry(entry: &LogEntry) -> Vec<DisplayEntry> {

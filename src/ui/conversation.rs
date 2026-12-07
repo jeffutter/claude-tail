@@ -8,9 +8,9 @@ use ratatui::{
     },
 };
 use std::collections::VecDeque;
-use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
 use super::styles::Theme;
+use super::text;
 use crate::logs::{DisplayEntry, ToolCallResult};
 
 pub struct ConversationView<'a> {
@@ -43,7 +43,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_tool_call(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         name: &str,
         input: &str,
         result: Option<&ToolCallResult>,
@@ -74,7 +74,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_inline_result(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         result: &ToolCallResult,
         content_width: usize,
     ) {
@@ -110,20 +110,8 @@ impl<'a> ConversationView<'a> {
             };
             lines.push(Line::from(Span::styled(format!("  {}", label), style)));
         } else {
-            // Truncate very long results (respecting char boundaries)
-            let display_content = if result.content.len() > 500 {
-                let truncate_at = result
-                    .content
-                    .char_indices()
-                    .take_while(|(i, _)| *i < 500)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                format!("{}...", &result.content[..truncate_at])
-            } else {
-                result.content.clone()
-            };
-            for line in wrap_text(&display_content, content_width.saturating_sub(2)) {
+            let display_content = text::excerpt(&result.content, 500);
+            for line in text::wrap(&display_content, content_width.saturating_sub(2)) {
                 lines.push(Line::from(Span::styled(format!("  {}", line), style)));
             }
         }
@@ -131,7 +119,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_bash_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         content_width: usize,
     ) {
@@ -157,7 +145,7 @@ impl<'a> ConversationView<'a> {
 
         // Command with syntax highlighting style
         if self.expand_tools && !command.is_empty() {
-            for line in wrap_text(&command, content_width.saturating_sub(2)) {
+            for line in text::wrap(&command, content_width.saturating_sub(2)) {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", line),
                     self.theme.tool_input,
@@ -168,7 +156,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_read_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         _content_width: usize,
     ) {
@@ -211,7 +199,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_write_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         content_width: usize,
     ) {
@@ -245,11 +233,7 @@ impl<'a> ConversationView<'a> {
         if self.expand_tools && !content.is_empty() {
             let preview_lines: Vec<&str> = content.lines().take(5).collect();
             for line in &preview_lines {
-                let truncated = if line.len() > content_width.saturating_sub(4) {
-                    format!("{}…", &line[..content_width.saturating_sub(5)])
-                } else {
-                    line.to_string()
-                };
+                let truncated = truncate_line(line, content_width.saturating_sub(4));
                 lines.push(Line::from(Span::styled(
                     format!("  │ {}", truncated),
                     self.theme.tool_input,
@@ -266,7 +250,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_edit_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         content_width: usize,
     ) {
@@ -337,7 +321,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_grep_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         _content_width: usize,
     ) {
@@ -379,7 +363,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_glob_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         _content_width: usize,
     ) {
@@ -410,7 +394,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_agent_like_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         label: &str,
         parsed: Option<&serde_json::Value>,
         content_width: usize,
@@ -444,19 +428,8 @@ impl<'a> ConversationView<'a> {
 
         // Show prompt when expanded
         if self.expand_tools && !prompt.is_empty() {
-            // Truncate long prompts (respecting char boundaries)
-            let display_prompt = if prompt.len() > 300 {
-                let truncate_at = prompt
-                    .char_indices()
-                    .take_while(|(i, _)| *i < 300)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                format!("{}...", &prompt[..truncate_at])
-            } else {
-                prompt
-            };
-            for line in wrap_text(&display_prompt, content_width.saturating_sub(2)) {
+            let display_prompt = text::excerpt(&prompt, 300);
+            for line in text::wrap(&display_prompt, content_width.saturating_sub(2)) {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", line),
                     self.theme.thinking,
@@ -467,7 +440,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_skill_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         content_width: usize,
     ) {
@@ -489,7 +462,7 @@ impl<'a> ConversationView<'a> {
         ]));
 
         if self.expand_tools && !args.is_empty() {
-            for line in wrap_text(&args, content_width.saturating_sub(2)) {
+            for line in text::wrap(&args, content_width.saturating_sub(2)) {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", line),
                     self.theme.thinking_collapsed,
@@ -500,7 +473,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_todowrite_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         parsed: Option<&serde_json::Value>,
         content_width: usize,
     ) {
@@ -579,7 +552,7 @@ impl<'a> ConversationView<'a> {
 
     fn render_generic_tool(
         &self,
-        lines: &mut Vec<Line<'a>>,
+        lines: &mut Vec<Line<'static>>,
         name: &str,
         input: &str,
         content_width: usize,
@@ -589,7 +562,7 @@ impl<'a> ConversationView<'a> {
             Span::styled(name.to_string(), self.theme.tool_name),
         ]));
         if self.expand_tools && !input.is_empty() {
-            for line in wrap_text(input, content_width) {
+            for line in text::wrap(&text::excerpt(input, 1000), content_width.saturating_sub(2)) {
                 lines.push(Line::from(Span::styled(
                     format!("  {}", line),
                     self.theme.tool_input,
@@ -598,14 +571,40 @@ impl<'a> ConversationView<'a> {
         }
     }
 
-    /// Calculate how many lines an entry would generate without actually rendering
-    fn calculate_entry_lines(&self, entry: &DisplayEntry, content_width: usize) -> usize {
+    /// Appends the lines for one entry. This is the only description of an
+    /// entry's height: scrolling counts the lines produced here.
+    fn render_entry(
+        &self,
+        lines: &mut Vec<Line<'static>>,
+        entry: &DisplayEntry,
+        content_width: usize,
+    ) {
         match entry {
             DisplayEntry::UserMessage { text, .. } => {
-                1 + wrap_text(text, content_width).len() + 1 // header + wrapped lines + blank
+                lines.push(Line::from(vec![
+                    Span::styled("User", self.theme.user_label),
+                    Span::raw(": "),
+                ]));
+                for line in text::wrap(text, content_width) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", line),
+                        self.theme.user_message,
+                    )));
+                }
+                lines.push(Line::from(""));
             }
             DisplayEntry::AssistantText { text, .. } => {
-                1 + wrap_text(text, content_width).len() + 1 // header + wrapped lines + blank
+                lines.push(Line::from(vec![
+                    Span::styled("Assistant", self.theme.assistant_label),
+                    Span::raw(": "),
+                ]));
+                for line in text::wrap(text, content_width) {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", line),
+                        self.theme.assistant_text,
+                    )));
+                }
+                lines.push(Line::from(""));
             }
             DisplayEntry::ToolCall {
                 name,
@@ -613,505 +612,120 @@ impl<'a> ConversationView<'a> {
                 result,
                 ..
             } => {
-                let count =
-                    self.calculate_tool_call_lines(name, input, result.as_ref(), content_width);
-                count + 1 // blank line
+                self.render_tool_call(lines, name, input, result.as_ref(), content_width);
+                lines.push(Line::from(""));
             }
-            DisplayEntry::ToolResult { content, .. } => {
-                let mut count = 1; // label line
+            DisplayEntry::ToolResult {
+                content, is_error, ..
+            } => {
+                let (label, style) = if *is_error {
+                    ("Error", self.theme.tool_error)
+                } else {
+                    ("Result", self.theme.tool_result)
+                };
+                lines.push(Line::from(Span::styled(format!("[{}]", label), style)));
                 if self.expand_tools && !content.is_empty() {
-                    let display_content = if content.len() > 500 {
-                        let truncate_at = content
-                            .char_indices()
-                            .take_while(|(i, _)| *i < 500)
-                            .last()
-                            .map(|(i, c)| i + c.len_utf8())
-                            .unwrap_or(0);
-                        &content[..truncate_at]
-                    } else {
-                        content.as_str()
-                    };
-                    count += wrap_text(display_content, content_width).len();
+                    let display_content = text::excerpt(content, 500);
+                    for line in text::wrap(&display_content, content_width) {
+                        lines.push(Line::from(Span::styled(format!("  {}", line), style)));
+                    }
                 }
-                count + 1 // blank line
+                lines.push(Line::from(""));
             }
             DisplayEntry::Thinking { text, .. } => {
                 if self.show_thinking {
-                    1 + wrap_text(text, content_width).len() + 1 // header + wrapped lines + blank
+                    lines.push(Line::from(Span::styled(
+                        "Thinking:",
+                        self.theme.thinking_collapsed,
+                    )));
+                    for line in text::wrap(text, content_width) {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {}", line),
+                            self.theme.thinking,
+                        )));
+                    }
+                    lines.push(Line::from(""));
                 } else {
-                    1 // collapsed indicator
+                    lines.push(Line::from(Span::styled(
+                        "[Thinking collapsed - press 't' to show]",
+                        self.theme.thinking_collapsed,
+                    )));
                 }
             }
-            DisplayEntry::HookEvent { command, .. } => {
-                let mut count = 1; // header
+            DisplayEntry::HookEvent {
+                event,
+                hook_name,
+                command,
+                ..
+            } => {
+                // Extract tool name from hook_name if present (e.g., "PostToolUse:Read" -> "Read")
+                let tool_info = hook_name
+                    .as_ref()
+                    .and_then(|name| name.split(':').nth(1).map(|s| s.to_string()));
+
+                // Build the header line
+                let header = if let Some(tool) = &tool_info {
+                    format!("Hook: {} ({})", event, tool)
+                } else {
+                    format!("Hook: {}", event)
+                };
+
+                lines.push(Line::from(Span::styled(header, self.theme.hook_event)));
+
+                // Show command if expanded and it's a real command (not just "callback")
                 if self.expand_tools
                     && let Some(cmd) = command
                     && cmd != "callback"
                 {
-                    count += 1; // command line
+                    let display_cmd = text::excerpt(cmd, 57);
+                    lines.push(Line::from(Span::styled(
+                        format!("  → {}", display_cmd),
+                        self.theme.hook_event,
+                    )));
                 }
-                count + 1 // blank line
+                lines.push(Line::from(""));
             }
-            DisplayEntry::AgentSpawn { description, .. } => {
-                let mut count = 1; // header
+            DisplayEntry::AgentSpawn {
+                agent_type,
+                description,
+                ..
+            } => {
+                lines.push(Line::from(vec![
+                    Span::styled("Agent: ", self.theme.agent_spawn),
+                    Span::styled(agent_type.clone(), self.theme.agent_spawn),
+                ]));
                 if !description.is_empty() {
-                    count += 1; // description line
+                    lines.push(Line::from(Span::styled(
+                        format!("  {}", description),
+                        self.theme.agent_spawn,
+                    )));
                 }
-                count + 1 // blank line
+                lines.push(Line::from(""));
             }
         }
     }
 
-    /// Calculate how many lines a tool call would generate
-    fn calculate_tool_call_lines(
-        &self,
-        name: &str,
-        input: &str,
-        result: Option<&ToolCallResult>,
-        content_width: usize,
-    ) -> usize {
-        let parsed: Option<serde_json::Value> = serde_json::from_str(input).ok();
-
-        let mut count = match name {
-            "Bash" => self.calculate_bash_tool_lines(parsed.as_ref(), content_width),
-            "Read" => self.calculate_read_tool_lines(parsed.as_ref()),
-            "Write" => self.calculate_write_tool_lines(parsed.as_ref(), content_width),
-            "Edit" => self.calculate_edit_tool_lines(parsed.as_ref()),
-            "Grep" => self.calculate_grep_tool_lines(parsed.as_ref()),
-            "Glob" => self.calculate_glob_tool_lines(parsed.as_ref()),
-            "Task" | "Agent" => self.calculate_task_tool_lines(parsed.as_ref(), content_width),
-            "Skill" => self.calculate_skill_tool_lines(parsed.as_ref(), content_width),
-            "TodoWrite" => self.calculate_todowrite_tool_lines(parsed.as_ref()),
-            _ => self.calculate_generic_tool_lines(input, content_width),
-        };
-
-        // Add inline result lines if present
-        if let Some(res) = result {
-            count += self.calculate_inline_result_lines(res, content_width);
-        }
-
-        count
-    }
-
-    fn calculate_bash_tool_lines(
-        &self,
-        parsed: Option<&serde_json::Value>,
-        content_width: usize,
-    ) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools
-            && let Some(command) = parsed
-                .and_then(|v| v.get("command"))
-                .and_then(|v| v.as_str())
-            && !command.is_empty()
-        {
-            count += wrap_text(command, content_width.saturating_sub(2)).len();
-        }
-        count
-    }
-
-    fn calculate_read_tool_lines(&self, parsed: Option<&serde_json::Value>) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools {
-            let offset = parsed
-                .and_then(|v| v.get("offset"))
-                .and_then(|v| v.as_u64());
-            let limit = parsed.and_then(|v| v.get("limit")).and_then(|v| v.as_u64());
-            if offset.is_some() || limit.is_some() {
-                count += 1; // range line
-            }
-        }
-        count
-    }
-
-    fn calculate_write_tool_lines(
-        &self,
-        parsed: Option<&serde_json::Value>,
-        _content_width: usize,
-    ) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools
-            && let Some(content) = parsed
-                .and_then(|v| v.get("content"))
-                .and_then(|v| v.as_str())
-        {
-            let line_count = content.lines().count();
-            if line_count > 0 {
-                count += line_count.min(5); // preview lines (max 5)
-                if line_count > 5 {
-                    count += 1; // "more lines" indicator
-                }
-            }
-        }
-        count
-    }
-
-    fn calculate_edit_tool_lines(&self, parsed: Option<&serde_json::Value>) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools {
-            if let Some(old_string) = parsed
-                .and_then(|v| v.get("old_string"))
-                .and_then(|v| v.as_str())
-                && !old_string.is_empty()
-            {
-                count += 1; // "- old:" label
-                count += old_string.lines().count().min(3);
-                if old_string.lines().count() > 3 {
-                    count += 1; // "more lines" indicator
-                }
-            }
-            if let Some(new_string) = parsed
-                .and_then(|v| v.get("new_string"))
-                .and_then(|v| v.as_str())
-                && !new_string.is_empty()
-            {
-                count += 1; // "+ new:" label
-                count += new_string.lines().count().min(3);
-                if new_string.lines().count() > 3 {
-                    count += 1; // "more lines" indicator
-                }
-            }
-        }
-        count
-    }
-
-    fn calculate_grep_tool_lines(&self, parsed: Option<&serde_json::Value>) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools {
-            let has_path = parsed
-                .and_then(|v| v.get("path"))
-                .and_then(|v| v.as_str())
-                .is_some();
-            let has_glob = parsed
-                .and_then(|v| v.get("glob"))
-                .and_then(|v| v.as_str())
-                .is_some();
-            if has_path || has_glob {
-                count += 1; // details line
-            }
-        }
-        count
-    }
-
-    fn calculate_glob_tool_lines(&self, parsed: Option<&serde_json::Value>) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools
-            && parsed
-                .and_then(|v| v.get("path"))
-                .and_then(|v| v.as_str())
-                .is_some()
-        {
-            count += 1; // path line
-        }
-        count
-    }
-
-    fn calculate_task_tool_lines(
-        &self,
-        parsed: Option<&serde_json::Value>,
-        content_width: usize,
-    ) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools
-            && let Some(prompt) = parsed
-                .and_then(|v| v.get("prompt"))
-                .and_then(|v| v.as_str())
-            && !prompt.is_empty()
-        {
-            let display_prompt = if prompt.len() > 300 {
-                &prompt[..300]
-            } else {
-                prompt
+    /// Renders any entries not yet in the cache.
+    fn update_cache(&self, cache: &mut LineCache, width: usize) {
+        let key = (width, self.show_thinking, self.expand_tools);
+        if cache.key != key {
+            *cache = LineCache {
+                key,
+                ..LineCache::default()
             };
-            count += wrap_text(display_prompt, content_width.saturating_sub(2)).len();
-        }
-        count
-    }
-
-    fn calculate_skill_tool_lines(
-        &self,
-        parsed: Option<&serde_json::Value>,
-        content_width: usize,
-    ) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools
-            && let Some(args) = parsed.and_then(|v| v.get("args")).and_then(|v| v.as_str())
-            && !args.is_empty()
-        {
-            count += wrap_text(args, content_width.saturating_sub(2)).len();
-        }
-        count
-    }
-
-    fn calculate_todowrite_tool_lines(&self, parsed: Option<&serde_json::Value>) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools
-            && let Some(todos) = parsed
-                .and_then(|v| v.get("todos"))
-                .and_then(|v| v.as_array())
-        {
-            count += todos.len(); // one line per todo item
-        }
-        count
-    }
-
-    fn calculate_generic_tool_lines(&self, input: &str, content_width: usize) -> usize {
-        let mut count = 1; // header
-        if self.expand_tools && !input.is_empty() {
-            count += wrap_text(input, content_width).len();
-        }
-        count
-    }
-
-    fn calculate_inline_result_lines(
-        &self,
-        result: &ToolCallResult,
-        content_width: usize,
-    ) -> usize {
-        if !self.expand_tools {
-            return 1; // collapsed indicator
         }
 
-        let mut count = 1; // separator line
-        if result.content.is_empty() {
-            count += 1; // empty result label
-        } else {
-            let display_content = if result.content.len() > 500 {
-                let truncate_at = result
-                    .content
-                    .char_indices()
-                    .take_while(|(i, _)| *i < 500)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(0);
-                &result.content[..truncate_at]
-            } else {
-                result.content.as_str()
-            };
-            count += wrap_text(display_content, content_width.saturating_sub(2)).len();
-        }
-        count
-    }
-
-    /// Calculate total lines that would be rendered for all entries
-    fn calculate_total_lines(&self, width: usize) -> usize {
         let content_width = width.saturating_sub(4);
-        self.entries
-            .iter()
-            .map(|entry| self.calculate_entry_lines(entry, content_width))
-            .sum()
-    }
-
-    /// Renders entries visible in the viewport plus a small buffer.
-    ///
-    /// # Returns
-    /// Returns a tuple of:
-    /// - Vec<Line>: Rendered lines for visible entries (plus buffer)
-    /// - usize: The line number where the returned Vec starts (for skip calculation)
-    ///
-    /// # Arguments
-    /// * `width` - Total content width for text wrapping
-    /// * `viewport_start` - First line to include (scroll offset)
-    /// * `viewport_height` - Number of lines in the visible viewport
-    fn render_entries(
-        &self,
-        width: usize,
-        viewport_start: usize,
-        viewport_height: usize,
-    ) -> (Vec<Line<'a>>, usize) {
-        let content_width = width.saturating_sub(4); // Account for borders and padding
-
-        // Single pass: calculate both start positions AND line counts to avoid redundant work
-        let entry_info: Vec<(usize, usize)> = {
-            let mut info = Vec::with_capacity(self.entries.len());
-            let mut current_line = 0;
-            for entry in self.entries.iter() {
-                let line_count = self.calculate_entry_lines(entry, content_width);
-                info.push((current_line, line_count));
-                current_line += line_count;
-            }
-            info
-        };
-
-        // Determine which entries intersect with viewport (with buffer)
-        let viewport_end = viewport_start + viewport_height;
-        let buffer = viewport_height / 4; // Buffer proportional to viewport height
-        let render_start = viewport_start.saturating_sub(buffer);
-        let render_end = viewport_end + buffer;
-
-        // Find entry range to render using cached line counts
-        let first_entry = entry_info
-            .iter()
-            .position(|(start, count)| start + count > render_start)
-            .unwrap_or(0);
-
-        let last_entry = entry_info
-            .iter()
-            .rposition(|(start, _)| *start < render_end)
-            .map(|i| i + 1)
-            .unwrap_or(self.entries.len())
-            .min(self.entries.len());
-
-        // Render only the visible range
-        let mut lines = Vec::new();
-
-        // Track where in the full content our rendered lines start
-        let render_offset = if first_entry < entry_info.len() {
-            entry_info[first_entry].0 // start line of first rendered entry
-        } else {
-            0
-        };
-
-        for entry in &self.entries.iter().collect::<Vec<_>>()[first_entry..last_entry] {
-            match entry {
-                DisplayEntry::UserMessage { text, .. } => {
-                    lines.push(Line::from(vec![
-                        Span::styled("User", self.theme.user_label),
-                        Span::raw(": "),
-                    ]));
-                    for line in wrap_text(text, content_width) {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}", line),
-                            self.theme.user_message,
-                        )));
-                    }
-                    lines.push(Line::from(""));
-                }
-                DisplayEntry::AssistantText { text, .. } => {
-                    lines.push(Line::from(vec![
-                        Span::styled("Assistant", self.theme.assistant_label),
-                        Span::raw(": "),
-                    ]));
-                    for line in wrap_text(text, content_width) {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}", line),
-                            self.theme.assistant_text,
-                        )));
-                    }
-                    lines.push(Line::from(""));
-                }
-                DisplayEntry::ToolCall {
-                    name,
-                    input,
-                    result,
-                    ..
-                } => {
-                    self.render_tool_call(&mut lines, name, input, result.as_ref(), content_width);
-                    lines.push(Line::from(""));
-                }
-                DisplayEntry::ToolResult {
-                    content, is_error, ..
-                } => {
-                    let (label, style) = if *is_error {
-                        ("Error", self.theme.tool_error)
-                    } else {
-                        ("Result", self.theme.tool_result)
-                    };
-                    lines.push(Line::from(Span::styled(format!("[{}]", label), style)));
-                    if self.expand_tools && !content.is_empty() {
-                        // Truncate very long results (respecting char boundaries)
-                        let display_content = if content.len() > 500 {
-                            let truncate_at = content
-                                .char_indices()
-                                .take_while(|(i, _)| *i < 500)
-                                .last()
-                                .map(|(i, c)| i + c.len_utf8())
-                                .unwrap_or(0);
-                            format!("{}...", &content[..truncate_at])
-                        } else {
-                            content.clone()
-                        };
-                        for line in wrap_text(&display_content, content_width) {
-                            lines.push(Line::from(Span::styled(format!("  {}", line), style)));
-                        }
-                    }
-                    lines.push(Line::from(""));
-                }
-                DisplayEntry::Thinking { text, .. } => {
-                    if self.show_thinking {
-                        lines.push(Line::from(Span::styled(
-                            "Thinking:",
-                            self.theme.thinking_collapsed,
-                        )));
-                        for line in wrap_text(text, content_width) {
-                            lines.push(Line::from(Span::styled(
-                                format!("  {}", line),
-                                self.theme.thinking,
-                            )));
-                        }
-                        lines.push(Line::from(""));
-                    } else {
-                        lines.push(Line::from(Span::styled(
-                            "[Thinking collapsed - press 't' to show]",
-                            self.theme.thinking_collapsed,
-                        )));
-                    }
-                }
-                DisplayEntry::HookEvent {
-                    event,
-                    hook_name,
-                    command,
-                    ..
-                } => {
-                    // Extract tool name from hook_name if present (e.g., "PostToolUse:Read" -> "Read")
-                    let tool_info = hook_name
-                        .as_ref()
-                        .and_then(|name| name.split(':').nth(1).map(|s| s.to_string()));
-
-                    // Build the header line
-                    let header = if let Some(tool) = &tool_info {
-                        format!("Hook: {} ({})", event, tool)
-                    } else {
-                        format!("Hook: {}", event)
-                    };
-
-                    lines.push(Line::from(Span::styled(header, self.theme.hook_event)));
-
-                    // Show command if expanded and it's a real command (not just "callback")
-                    if self.expand_tools
-                        && let Some(cmd) = command
-                        && cmd != "callback"
-                    {
-                        // Abbreviate long commands (respecting char boundaries)
-                        let display_cmd = if cmd.len() > 60 {
-                            let truncate_at = cmd
-                                .char_indices()
-                                .take_while(|(i, _)| *i < 57)
-                                .last()
-                                .map(|(i, c)| i + c.len_utf8())
-                                .unwrap_or(0);
-                            format!("{}...", &cmd[..truncate_at])
-                        } else {
-                            cmd.clone()
-                        };
-                        lines.push(Line::from(Span::styled(
-                            format!("  → {}", display_cmd),
-                            self.theme.hook_event,
-                        )));
-                    }
-                    lines.push(Line::from(""));
-                }
-                DisplayEntry::AgentSpawn {
-                    agent_type,
-                    description,
-                    ..
-                } => {
-                    lines.push(Line::from(vec![
-                        Span::styled("Agent: ", self.theme.agent_spawn),
-                        Span::styled(agent_type.clone(), self.theme.agent_spawn),
-                    ]));
-                    if !description.is_empty() {
-                        lines.push(Line::from(Span::styled(
-                            format!("  {}", description),
-                            self.theme.agent_spawn,
-                        )));
-                    }
-                    lines.push(Line::from(""));
+        for entry in self.entries.iter().skip(cache.entry_starts.len()) {
+            let start = cache.lines.len();
+            cache.entry_starts.push(start);
+            self.render_entry(&mut cache.lines, entry, content_width);
+            for span in cache.lines[start..].iter_mut().flat_map(|l| &mut l.spans) {
+                if span.content.chars().any(char::is_control) {
+                    span.content = text::clean(&span.content).replace('\n', " ").into();
                 }
             }
         }
-
-        (lines, render_offset)
     }
 }
 
@@ -1152,37 +766,23 @@ impl<'a> StatefulWidget for ConversationView<'a> {
             return;
         }
 
-        // Calculate total lines first for follow mode and scrolling
-        let total_lines = self.calculate_total_lines(padded.width as usize);
+        self.update_cache(&mut state.cache, padded.width as usize);
+        let total_lines = state.cache.lines.len();
 
         // Update state with total lines for scrollbar
         state.total_lines = total_lines;
 
-        // Auto-scroll to bottom if follow mode is enabled
-        if state.follow_mode && total_lines > inner.height as usize {
-            state.scroll_offset = total_lines.saturating_sub(inner.height as usize);
-        }
-
-        // Clamp scroll offset
+        // Auto-scroll to bottom if follow mode is enabled, and clamp
         let max_scroll = total_lines.saturating_sub(inner.height as usize);
+        if state.follow_mode {
+            state.scroll_offset = max_scroll;
+        }
         state.scroll_offset = state.scroll_offset.min(max_scroll);
 
-        // Render entries in viewport range (with small buffer)
-        let (lines, render_offset) = self.render_entries(
-            padded.width as usize,
-            state.scroll_offset,
-            inner.height as usize,
-        );
-
-        // Calculate how many lines to skip from the rendered content
-        // render_offset is where the rendered lines start in the full content
-        let skip_in_rendered = state.scroll_offset.saturating_sub(render_offset);
-
-        // Slice the visible portion from the rendered lines
-        let visible_lines: Vec<Line> = lines
-            .into_iter()
-            .skip(skip_in_rendered)
+        let visible_lines: Vec<Line> = state.cache.lines[state.scroll_offset..]
+            .iter()
             .take(inner.height as usize)
+            .cloned()
             .collect();
 
         let paragraph = Paragraph::new(Text::from(visible_lines));
@@ -1212,31 +812,9 @@ impl<'a> StatefulWidget for ConversationView<'a> {
     }
 }
 
-/// Truncates a line to fit within a given width, adding ellipsis if needed
+/// Cleans a single line of log content and fits it to `max_width`.
 fn truncate_line(line: &str, max_width: usize) -> String {
-    // Compare and truncate by display width (and on char boundaries) so that
-    // multi-byte UTF-8 and wide characters don't cause byte-slice panics.
-    if line.width() <= max_width {
-        return line.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-
-    // Reserve one column for the ellipsis.
-    let budget = max_width - 1;
-    let mut width = 0;
-    let mut truncated = String::new();
-    for c in line.chars() {
-        let cw = c.width().unwrap_or(0);
-        if width + cw > budget {
-            break;
-        }
-        width += cw;
-        truncated.push(c);
-    }
-    truncated.push('…');
-    truncated
+    text::truncate_end(&text::clean(line), max_width)
 }
 
 /// Abbreviates a file path for display (e.g., ~/s/c/project/src/main.rs)
@@ -1264,10 +842,8 @@ fn abbreviate_path(path: &str) -> String {
             if i == 0 || i >= parts.len() - 2 || part.is_empty() {
                 part.to_string()
             } else {
-                part.chars()
-                    .next()
-                    .map(|c| c.to_string())
-                    .unwrap_or_default()
+                let keep = if part.starts_with('.') { 2 } else { 1 };
+                part.chars().take(keep).collect()
             }
         })
         .collect();
@@ -1275,43 +851,21 @@ fn abbreviate_path(path: &str) -> String {
     abbreviated.join("/")
 }
 
-fn wrap_text(text: &str, width: usize) -> Vec<String> {
-    let mut lines = Vec::new();
-
-    for line in text.lines() {
-        if line.width() <= width {
-            lines.push(line.to_string());
-        } else {
-            // Simple word wrapping
-            let mut current_line = String::new();
-            for word in line.split_whitespace() {
-                if current_line.is_empty() {
-                    current_line = word.to_string();
-                } else if current_line.width() + 1 + word.width() <= width {
-                    current_line.push(' ');
-                    current_line.push_str(word);
-                } else {
-                    lines.push(current_line);
-                    current_line = word.to_string();
-                }
-            }
-            if !current_line.is_empty() {
-                lines.push(current_line);
-            }
-        }
-    }
-
-    if lines.is_empty() {
-        lines.push(String::new());
-    }
-
-    lines
-}
-
 pub struct ConversationState {
     pub scroll_offset: usize,
     pub total_lines: usize,
     pub follow_mode: bool,
+    cache: LineCache,
+}
+
+/// Rendered lines for a prefix of the conversation.
+#[derive(Default)]
+struct LineCache {
+    /// Width, show_thinking and expand_tools the lines were rendered with.
+    key: (usize, bool, bool),
+    lines: Vec<Line<'static>>,
+    /// First line of each rendered entry.
+    entry_starts: Vec<usize>,
 }
 
 impl ConversationState {
@@ -1320,6 +874,15 @@ impl ConversationState {
             scroll_offset: 0,
             total_lines: 0,
             follow_mode: true, // Start with follow mode enabled
+            cache: LineCache::default(),
+        }
+    }
+
+    /// Call when the entry at `index` or any after it has changed.
+    pub fn invalidate_from(&mut self, index: usize) {
+        if let Some(&start) = self.cache.entry_starts.get(index) {
+            self.cache.lines.truncate(start);
+            self.cache.entry_starts.truncate(index);
         }
     }
 
@@ -1352,5 +915,41 @@ impl ConversationState {
 impl Default for ConversationState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool(name: &str, input: serde_json::Value) -> DisplayEntry {
+        DisplayEntry::ToolCall {
+            name: name.into(),
+            input: input.to_string(),
+            id: String::new(),
+            timestamp: None,
+            result: None,
+        }
+    }
+
+    #[test]
+    fn long_multibyte_tool_input_renders() {
+        let long = format!("a{}", "é".repeat(400));
+        let entries = VecDeque::from([
+            tool(
+                "Write",
+                serde_json::json!({"file_path": "/f", "content": long}),
+            ),
+            tool("Agent", serde_json::json!({"prompt": long})),
+        ]);
+        let theme = Theme::default();
+        let area = Rect::new(0, 0, 40, 10);
+        let mut state = ConversationState::new();
+        ConversationView::new(&entries, false, &theme, false, true, false).render(
+            area,
+            &mut Buffer::empty(area),
+            &mut state,
+        );
+        assert!(state.total_lines > 0);
     }
 }

@@ -1,11 +1,9 @@
 pub mod parser;
 pub mod project;
+pub mod tail;
 pub mod types;
-pub mod watcher;
 
-pub use parser::{
-    ParseResult, merge_tool_results, parse_jsonl_file_async, parse_jsonl_from_position_async,
-};
+pub use parser::merge_tool_results;
 pub use project::{Project, Session, discover_agents, discover_projects, discover_sessions};
+pub use tail::{Tail, TailBatch};
 pub use types::{Agent, DisplayEntry, ToolCallResult};
-pub use watcher::{SessionWatcher, WatcherEvent};

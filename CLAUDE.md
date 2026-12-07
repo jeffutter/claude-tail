@@ -32,7 +32,7 @@ src/
 │   ├── types.rs    # Data structures matching Claude's API format
 │   ├── parser.rs   # JSONL → DisplayEntry conversion
 │   ├── project.rs  # Project/session/agent discovery from ~/.claude/projects/
-│   └── watcher.rs  # File system monitoring with debouncing
+│   └── tail.rs     # Follows the selected log file (length polling)
 ├── themes/
 │   ├── mod.rs      # Theme loading (bundled + custom from ~/.config/claude-tail/themes/)
 │   └── presets/    # Built-in Base16 themes (tokyonight-storm, catppuccin-mocha, etc.)
@@ -40,21 +40,24 @@ src/
     ├── styles.rs       # Theme application and color definitions
     ├── layout.rs       # Dynamic pane layout (collapses unfocused panes)
     ├── conversation.rs # Main conversation view rendering
+    ├── text.rs         # Cleaning, wrapping and truncating log text
     ├── project_list.rs # Projects list widget
     ├── session_list.rs # Sessions list widget
     └── agent_list.rs   # Agents list widget (main agent + sub-agents)
 ```
 
-**Data flow**: File System → Watcher → App Event → Parser → DisplayEntry → UI Widgets → Terminal
+**Data flow**: File System → Tail → Parser → DisplayEntry → App → UI Widgets → Terminal
 
-**Key dependencies**: `ratatui` (TUI rendering), `crossterm` (terminal control), `tokio` (async runtime), `notify` (file watching), `serde_json`/`serde_yaml` (parsing)
+**Selection**: input only changes what is selected; `App::sync` loads whatever that is.
+
+**Key dependencies**: `ratatui` (TUI rendering), `crossterm` (terminal control), `tokio` (async runtime), `serde_json`/`serde_yaml` (parsing)
 
 ## Key Concepts
 
 - **Four-pane navigation**: Projects, Sessions, Agents, Conversation. Tab cycles focus. Unfocused panes collapse to single-letter indicators.
-- **Agents**: Each session has a main agent plus optional sub-agents (stored in `{session_id}/subagents/`).
+- **Agents**: Each session has a main agent plus optional sub-agents (`{session_id}/subagents/`) and dynamic workflow agents (`{session_id}/subagents/workflows/{run_id}/`). Names come from `agent-*.meta.json`.
 - **DisplayEntry**: Normalized log content—user messages, assistant text, tool calls, thinking blocks, hook events, agent spawns.
 - **Themes**: Base16 color schemes. Six bundled themes; custom themes load from `~/.config/claude-tail/themes/`.
 - **Follow mode**: Auto-scroll to latest content (toggle with `f`).
 - **Incremental parsing**: Parser tracks file position to handle streaming updates efficiently.
-- **Path encoding**: Projects use encoded paths (dashes replace slashes) with fallback to `sessions-index.json` for originals.
+- **Path encoding**: Project directory names are lossy (every non-alphanumeric becomes `-`), so the real path is read from the `cwd` field in the logs.

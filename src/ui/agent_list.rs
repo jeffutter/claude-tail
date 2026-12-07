@@ -8,6 +8,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthStr;
 
 use super::styles::Theme;
+use super::text;
 use crate::logs::Agent;
 
 pub struct AgentList<'a> {
@@ -78,8 +79,15 @@ impl<'a> StatefulWidget for AgentList<'a> {
                 };
 
                 // Build multi-span line with right-aligned timestamp
-                let label = format!("{}{}", prefix, agent.display_name);
                 let timestamp = format!("({})", agent.timestamp_str());
+                // Prefix, timestamp and a space between them are always shown
+                let room = (available_width as usize)
+                    .saturating_sub(prefix.width() + timestamp.width() + 1);
+                let label = format!(
+                    "{}{}",
+                    prefix,
+                    text::truncate_end(&agent.display_name, room)
+                );
 
                 let label_width = label.width();
                 let timestamp_width = timestamp.width();
