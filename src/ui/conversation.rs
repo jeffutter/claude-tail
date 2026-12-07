@@ -617,11 +617,7 @@ impl<'a> ConversationView<'a> {
                     self.calculate_tool_call_lines(name, input, result.as_ref(), content_width);
                 count + 1 // blank line
             }
-            DisplayEntry::ToolResult {
-                content,
-                is_error: _,
-                ..
-            } => {
+            DisplayEntry::ToolResult { content, .. } => {
                 let mut count = 1; // label line
                 if self.expand_tools && !content.is_empty() {
                     let display_content = if content.len() > 500 {
