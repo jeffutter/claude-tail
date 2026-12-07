@@ -1,6 +1,6 @@
 use anyhow::Result;
 use notify::{RecommendedWatcher, RecursiveMode};
-use notify_debouncer_mini::{DebouncedEventKind, new_debouncer};
+use notify_debouncer_mini::{DebouncedEventBatch, DebouncedEventKind, new_debouncer};
 use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -34,7 +34,7 @@ impl LogWatcher {
         std::thread::spawn(move || {
             while let Ok(events) = rx.recv() {
                 match events {
-                    Ok(events) => {
+                    Ok(DebouncedEventBatch::Events(events)) => {
                         for event in events {
                             if event.kind == DebouncedEventKind::Any
                                 && (event.path == watch_path || event.path.starts_with(&watch_path))
@@ -43,6 +43,12 @@ impl LogWatcher {
                             }
                         }
                     }
+                    // Events may have been missed. Report the watched file as modified so
+                    // the reader re-reads from its saved position and catches up.
+                    Ok(DebouncedEventBatch::Rescan) => {
+                        let _ = event_tx.send(WatcherEvent::FileModified(watch_path.clone()));
+                    }
+                    Ok(_) => {}
                     Err(e) => {
                         let _ = event_tx.send(WatcherEvent::Error(e.to_string()));
                     }
