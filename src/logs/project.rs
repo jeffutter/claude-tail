@@ -83,46 +83,71 @@ pub fn get_claude_projects_dir() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(".claude").join("projects"))
 }
 
-/// Time of the newest timestamped entry in a JSONL file, falling back to the
-/// file's modification time.
+/// Returns the newest line of a JSONL file that `matching` accepts.
 ///
-/// Only the tail is read. Many trailing entries carry no timestamp and a single
-/// entry can be far larger than the first window, so the window grows until one
-/// is found.
+/// Only the tail is read, so a match more than 2 MB before the end is missed.
+/// A single entry can be far larger than the first window, so the window grows
+/// until a line matches. The line cut off at the start of a window is passed to
+/// `matching` too, which must reject it (as parsing it as JSON does).
+fn find_newest_line<T>(path: &Path, matching: impl Fn(&[u8]) -> Option<T>) -> Option<T> {
+    let mut file = File::open(path).ok()?;
+    let len = file.metadata().ok()?.len();
+    for window in [8 * 1024, 128 * 1024, 2 * 1024 * 1024] {
+        file.seek(SeekFrom::Start(len.saturating_sub(window)))
+            .ok()?;
+        let mut tail = Vec::new();
+        (&mut file).take(window).read_to_end(&mut tail).ok()?;
+
+        let found = tail.rsplit(|b| *b == b'\n').find_map(&matching);
+        if found.is_some() {
+            return found;
+        }
+        if window >= len {
+            break;
+        }
+    }
+    None
+}
+
+/// Time of the newest timestamped entry in a JSONL file, falling back to the
+/// file's modification time. Many trailing entries carry no timestamp.
 fn get_last_jsonl_timestamp(path: &Path) -> SystemTime {
     #[derive(Deserialize)]
     struct TimestampOnly {
         timestamp: Option<DateTime<Utc>>,
     }
 
-    let find = || -> Option<SystemTime> {
-        let mut file = File::open(path).ok()?;
-        let len = file.metadata().ok()?.len();
-        for window in [8 * 1024, 128 * 1024, 2 * 1024 * 1024] {
-            file.seek(SeekFrom::Start(len.saturating_sub(window)))
-                .ok()?;
-            let mut tail = Vec::new();
-            (&mut file).take(window).read_to_end(&mut tail).ok()?;
-
-            let found = tail.rsplit(|b| *b == b'\n').find_map(|line| {
-                serde_json::from_slice::<TimestampOnly>(line)
-                    .ok()?
-                    .timestamp
-            });
-            if let Some(timestamp) = found {
-                return Some(timestamp.into());
-            }
-            if window >= len {
-                break;
-            }
-        }
-        None
-    };
-
-    find().unwrap_or_else(|| {
+    find_newest_line(path, |line| {
+        serde_json::from_slice::<TimestampOnly>(line)
+            .ok()?
+            .timestamp
+    })
+    .map(SystemTime::from)
+    .unwrap_or_else(|| {
         std::fs::metadata(path)
             .and_then(|m| m.modified())
             .unwrap_or(SystemTime::UNIX_EPOCH)
+    })
+}
+
+/// The newest title Claude Code generated for a session. It re-appends the title
+/// as the session goes on, which keeps it near the end of the log.
+fn read_ai_title(path: &Path) -> Option<String> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct TitleEntry {
+        r#type: String,
+        ai_title: String,
+    }
+
+    find_newest_line(path, |line| {
+        let entry: TitleEntry = serde_json::from_slice(line).ok()?;
+        if entry.r#type != "ai-title" {
+            return None;
+        }
+        // The title is written to the terminal as is
+        let title: String = entry.ai_title.chars().filter(|c| !c.is_control()).collect();
+        (!title.is_empty()).then_some(title)
     })
 }
 
@@ -370,7 +395,8 @@ pub fn discover_sessions(project: &Project) -> Result<Vec<Session>> {
 
             let last_modified = get_last_jsonl_timestamp(&path);
 
-            let summary = summaries.get(&session_id).cloned().flatten();
+            let summary =
+                read_ai_title(&path).or_else(|| summaries.get(&session_id).cloned().flatten());
 
             sessions.push(Session {
                 id: session_id,
@@ -439,23 +465,11 @@ impl Session {
 
     /// Returns display name with timestamp: "summary (HH:MM:SS)" or "id... (HH:MM:SS)"
     pub fn display_name(&self) -> String {
-        let timestamp = self.timestamp_str();
-        if let Some(ref summary) = self.summary {
-            // Truncate long summaries (respecting char boundaries)
-            if summary.len() > 40 {
-                let truncate_at = summary
-                    .char_indices()
-                    .take_while(|(i, _)| *i < 37)
-                    .last()
-                    .map(|(i, c)| i + c.len_utf8())
-                    .unwrap_or(summary.len());
-                format!("{}... ({})", &summary[..truncate_at], timestamp)
-            } else {
-                format!("{} ({})", summary, timestamp)
-            }
-        } else {
-            format!("{} ({})", self.short_id(), timestamp)
-        }
+        format!(
+            "{} ({})",
+            self.display_name_without_timestamp(),
+            self.timestamp_str()
+        )
     }
 }
 
@@ -759,5 +773,79 @@ mod tests {
         );
         let expected: DateTime<Utc> = "2020-01-02T03:04:05Z".parse().unwrap();
         assert_eq!(get_last_jsonl_timestamp(&path), SystemTime::from(expected));
+    }
+
+    const SESSION_ID: &str = "37ae5dbf-0000";
+
+    /// Discovers the one session in a project holding `log`, with `index` as its
+    /// sessions-index.json summary.
+    fn discover_one(log: &str, index: Option<&str>) -> Session {
+        let dir = tempfile::tempdir().unwrap();
+        write(&dir.path().join(format!("{SESSION_ID}.jsonl")), log);
+        if let Some(summary) = index {
+            write(
+                &dir.path().join("sessions-index.json"),
+                &format!(r#"{{"entries":[{{"sessionId":"{SESSION_ID}","summary":"{summary}"}}]}}"#),
+            );
+        }
+        let project = Project {
+            path: dir.path().into(),
+            ..project("/a/app")
+        };
+        discover_sessions(&project).unwrap().remove(0)
+    }
+
+    fn title_entry(title: &str) -> String {
+        format!("{{\"type\":\"ai-title\",\"aiTitle\":\"{title}\"}}\n")
+    }
+
+    fn untitled_entry(bytes: usize) -> String {
+        format!("{{\"type\":\"x\",\"p\":\"{}\"}}\n", "a".repeat(bytes))
+    }
+
+    #[test]
+    fn newest_ai_title_names_the_session() {
+        let log = title_entry("Old title") + &title_entry("New title") + &untitled_entry(10);
+        let session = discover_one(&log, Some("Index summary"));
+        assert_eq!(session.display_name_without_timestamp(), "New title");
+        assert_eq!(
+            session.display_name(),
+            format!("New title ({})", session.timestamp_str())
+        );
+    }
+
+    #[test]
+    fn ai_title_loses_control_characters() {
+        let log = title_entry("Kept") + &title_entry(r"\u001b[2JClear\n");
+        assert_eq!(
+            discover_one(&log, None).summary.as_deref(),
+            Some("[2JClear")
+        );
+        let log = title_entry("Kept") + &title_entry(r"\u0007");
+        assert_eq!(discover_one(&log, None).summary.as_deref(), Some("Kept"));
+    }
+
+    #[test]
+    fn ai_title_is_found_behind_a_large_entry() {
+        let log = title_entry("Far back") + &untitled_entry(200 * 1024);
+        assert_eq!(
+            discover_one(&log, None).summary.as_deref(),
+            Some("Far back")
+        );
+    }
+
+    #[test]
+    fn ai_title_lookup_stops_two_megabytes_from_the_end() {
+        let log = title_entry("Too far back") + &untitled_entry(2 * 1024 * 1024);
+        assert_eq!(discover_one(&log, None).summary, None);
+    }
+
+    #[test]
+    fn untitled_session_shows_index_summary_or_short_id() {
+        let log = untitled_entry(10);
+        let indexed = discover_one(&log, Some("Index summary"));
+        assert_eq!(indexed.display_name_without_timestamp(), "Index summary");
+        let bare = discover_one(&log, None);
+        assert_eq!(bare.display_name_without_timestamp(), "37ae5dbf...");
     }
 }
