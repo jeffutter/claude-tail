@@ -17,20 +17,16 @@ pub struct Project {
     pub encoded_path: String,
     pub original_path: PathBuf,
     pub last_modified: SystemTime,
+    /// Whether the working directory is under a system temp directory
+    pub is_temp: bool,
+    /// Repository name, when the working directory is inside a git worktree
+    pub worktree_of: Option<String>,
+    /// Trailing parent folders, set only when another project would otherwise
+    /// be listed identically
+    pub qualifier: Option<String>,
 }
 
 impl Project {
-    /// Returns the timestamp formatted as HH:MM:SS
-    pub fn timestamp_str(&self) -> String {
-        let datetime: DateTime<Local> = self.last_modified.into();
-        datetime.format("%H:%M:%S").to_string()
-    }
-
-    /// Returns display string with timestamp: "abbreviated_path (HH:MM:SS)"
-    pub fn display_name_with_timestamp(&self) -> String {
-        format!("{} ({})", self.abbreviated_path(), self.timestamp_str())
-    }
-
     /// Returns an abbreviated path like `~/s/c/my-project`
     pub fn abbreviated_path(&self) -> String {
         let relative =
@@ -198,6 +194,9 @@ pub fn discover_projects() -> Result<Vec<Project>> {
                 name,
                 path,
                 encoded_path,
+                is_temp: is_temp_path(&original_path),
+                worktree_of: worktree_of(&original_path),
+                qualifier: None,
                 original_path,
                 last_modified,
             });
@@ -206,7 +205,98 @@ pub fn discover_projects() -> Result<Vec<Project>> {
 
     // Sort by last modified, newest first
     projects.sort_by_key(|p| std::cmp::Reverse(p.last_modified));
+    assign_qualifiers(&mut projects, dirs::home_dir().as_deref());
     Ok(projects)
+}
+
+fn is_temp_path(path: &Path) -> bool {
+    ["/tmp", "/private/tmp", "/private/var/folders"]
+        .iter()
+        .any(|temp| path.starts_with(temp))
+}
+
+/// The repository a working directory belongs to, if it is in a linked git
+/// worktree.
+///
+/// A worktree has a `.git` *file* pointing at `{repo}/worktrees/{name}`. A
+/// submodule has one too, but it points into `modules/`.
+fn worktree_of(path: &Path) -> Option<String> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let root = path.ancestors().find(|dir| dir.join(".git").exists())?;
+    // Reading fails for the `.git` directory of an ordinary checkout
+    let pointer = std::fs::read_to_string(root.join(".git")).ok()?;
+    let git_dir = root.join(pointer.strip_prefix("gitdir:")?.trim());
+
+    let worktrees = git_dir.parent()?;
+    if worktrees.file_name()? != "worktrees" {
+        return None;
+    }
+    // A relative pointer leaves `..` in the path, which has no file name
+    let common = worktrees.parent()?;
+    let common = common.canonicalize().unwrap_or_else(|_| common.into());
+
+    // `repo/.git` and `repo/.bare` are named after `repo`, `repo.git` after itself
+    let name = common.file_name()?.to_str()?;
+    if name.starts_with('.') {
+        Some(common.parent()?.file_name()?.to_str()?.to_string())
+    } else {
+        Some(name.strip_suffix(".git").unwrap_or(name).to_string())
+    }
+}
+
+/// Gives projects that would be listed identically the fewest trailing parent
+/// folders that tell them apart.
+fn assign_qualifiers(projects: &mut [Project], home: Option<&Path>) {
+    let parents: Vec<PathBuf> = projects
+        .iter()
+        .map(|p| {
+            let parent = p.original_path.parent().unwrap_or(Path::new(""));
+            match home.and_then(|home| parent.strip_prefix(home).ok()) {
+                Some(rest) => Path::new("~").join(rest),
+                None => parent.to_path_buf(),
+            }
+        })
+        .collect();
+    // The last `n` folders, or all of them if there are fewer
+    let tail = |i: usize, n: usize| -> PathBuf {
+        let parts: Vec<_> = parents[i].components().collect();
+        parts[parts.len().saturating_sub(n)..].iter().collect()
+    };
+
+    let mut alike: HashMap<(bool, &str, Option<&str>), Vec<usize>> = HashMap::new();
+    for (i, p) in projects.iter().enumerate() {
+        alike
+            .entry((p.is_temp, &p.name, p.worktree_of.as_deref()))
+            .or_default()
+            .push(i);
+    }
+
+    let mut qualifiers = Vec::new();
+    for group in alike.values().filter(|group| group.len() > 1) {
+        for &i in group {
+            // Two log directories can report the same working directory, which
+            // no number of parents separates
+            let others: Vec<usize> = group
+                .iter()
+                .copied()
+                .filter(|&j| parents[j] != parents[i])
+                .collect();
+            if others.is_empty() {
+                continue;
+            }
+            let depth = parents[i].components().count();
+            let n = (1..depth)
+                .find(|&n| others.iter().all(|&j| tail(j, n) != tail(i, n)))
+                .unwrap_or(depth);
+            qualifiers.push((i, tail(i, n).to_string_lossy().into_owned()));
+        }
+    }
+
+    for (i, qualifier) in qualifiers {
+        projects[i].qualifier = Some(qualifier);
+    }
 }
 
 /// How Claude Code derives a project directory name from a working directory.
@@ -492,6 +582,102 @@ mod tests {
     fn write(path: &Path, content: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, content).unwrap();
+    }
+
+    fn project(original_path: &str) -> Project {
+        let original_path = PathBuf::from(original_path);
+        Project {
+            name: original_path.file_name().unwrap().to_str().unwrap().into(),
+            path: PathBuf::new(),
+            encoded_path: String::new(),
+            is_temp: is_temp_path(&original_path),
+            worktree_of: None,
+            qualifier: None,
+            original_path,
+            last_modified: SystemTime::UNIX_EPOCH,
+        }
+    }
+
+    fn qualifiers(paths: &[&str]) -> Vec<Option<String>> {
+        let mut projects: Vec<Project> = paths.iter().map(|p| project(p)).collect();
+        assign_qualifiers(&mut projects, Some(Path::new("/home/me")));
+        projects.into_iter().map(|p| p.qualifier).collect()
+    }
+
+    #[test]
+    fn temp_directories_match_whole_components() {
+        for temp in ["/tmp/x", "/private/tmp/a/b", "/private/var/folders/ab/T/x"] {
+            assert!(is_temp_path(Path::new(temp)), "{temp}");
+        }
+        for other in ["/tmpfoo/x", "/home/me/tmp/x", "/private/var/db"] {
+            assert!(!is_temp_path(Path::new(other)), "{other}");
+        }
+    }
+
+    #[test]
+    fn worktrees_report_their_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let pointer = |at: &str, gitdir: &str| {
+            write(&root.join(at).join(".git"), &format!("gitdir: {gitdir}\n"));
+        };
+        let absolute = |rest: &str| root.join(rest).to_string_lossy().into_owned();
+
+        std::fs::create_dir_all(root.join("repo/.git/worktrees/wt")).unwrap();
+        pointer("wt", &absolute("repo/.git/worktrees/wt"));
+        std::fs::create_dir_all(root.join("wt/crates/inner")).unwrap();
+        pointer("repo/vendor/sub", &absolute("repo/.git/modules/sub"));
+        pointer("of-bare", &absolute("shop.git/worktrees/of-bare"));
+        pointer("proj/main", &absolute("proj/.bare/worktrees/main"));
+        pointer("repo/nested", "../.git/worktrees/nested");
+
+        let of = |at: &str| worktree_of(&root.join(at));
+        assert_eq!(of("wt").as_deref(), Some("repo"));
+        assert_eq!(of("wt/crates/inner").as_deref(), Some("repo"));
+        assert_eq!(of("repo"), None);
+        assert_eq!(of("repo/vendor/sub"), None);
+        assert_eq!(of("of-bare").as_deref(), Some("shop"));
+        assert_eq!(of("proj/main").as_deref(), Some("proj"));
+        assert_eq!(of("repo/nested").as_deref(), Some("repo"));
+        assert_eq!(of("deleted/worktree"), None);
+    }
+
+    #[test]
+    fn unique_names_get_no_qualifier() {
+        assert_eq!(qualifiers(&["/a/one", "/a/two"]), [None, None]);
+        // The temp group is listed separately, so it cannot clash
+        assert_eq!(qualifiers(&["/a/one", "/tmp/one"]), [None, None]);
+    }
+
+    #[test]
+    fn clashing_names_get_as_few_parents_as_needed() {
+        let some = |s: &str| Some(s.to_string());
+        assert_eq!(
+            qualifiers(&["/home/me/cairn/shop", "/home/me/scree/shop"]),
+            [some("cairn"), some("scree")]
+        );
+        assert_eq!(
+            qualifiers(&["/w/a/x/app", "/w/b/x/app", "/w/y/app"]),
+            [some("a/x"), some("b/x"), some("y")]
+        );
+        // One path's parents are the tail of the other's
+        assert_eq!(
+            qualifiers(&["/p/app", "/q/p/app", "/home/me/app"]),
+            [some("/p"), some("q/p"), some("~")]
+        );
+    }
+
+    #[test]
+    fn identical_paths_terminate_without_a_qualifier() {
+        assert_eq!(qualifiers(&["/a/app", "/a/app"]), [None, None]);
+        assert_eq!(
+            qualifiers(&["/a/app", "/a/app", "/b/app"]),
+            [
+                Some("a".to_string()),
+                Some("a".to_string()),
+                Some("b".to_string())
+            ]
+        );
     }
 
     #[test]

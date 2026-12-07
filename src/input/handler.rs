@@ -56,11 +56,11 @@ pub fn handle_key_event(app: &mut App, key: KeyEvent) -> Action {
 fn handle_projects_input(app: &mut App, key: KeyEvent) -> Action {
     match key.code {
         KeyCode::Char('j') | KeyCode::Down => {
-            app.project_state.next(app.projects.len());
+            app.project_state.next(app.project_rows().len());
             Action::Redraw
         }
         KeyCode::Char('k') | KeyCode::Up => {
-            app.project_state.previous(app.projects.len());
+            app.project_state.previous(app.project_rows().len());
             Action::Redraw
         }
         KeyCode::Char('g') => {
@@ -68,11 +68,14 @@ fn handle_projects_input(app: &mut App, key: KeyEvent) -> Action {
             Action::Redraw
         }
         KeyCode::Char('G') => {
-            app.project_state.last(app.projects.len());
+            app.project_state.last(app.project_rows().len());
             Action::Redraw
         }
         KeyCode::Enter => {
-            app.focus = FocusPane::Sessions;
+            // On the temp row Enter folds it rather than moving on
+            if !app.toggle_temp_if_selected() {
+                app.focus = FocusPane::Sessions;
+            }
             Action::Redraw
         }
         _ => Action::None,

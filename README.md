@@ -13,6 +13,7 @@ Claude Code stores conversation history as JSONL files in `~/.claude/projects/`.
 ## Features
 
 - **Four-pane navigation**: Projects → Sessions → Agents → Conversation
+- **Readable project list**: Folder names first, git worktrees marked with their repository, and projects under temp directories folded into one row
 - **Sub-agent support**: View main agent, spawned sub-agents and dynamic workflow agents separately
 - **Real-time updates**: New messages appear as they are written
 - **Collapsible content**: Toggle thinking blocks and tool call details
@@ -74,7 +75,7 @@ claude-tail --list-themes             # Show available themes
 | `k` / `↑` | Move up |
 | `g` | Jump to top |
 | `G` | Jump to bottom |
-| `Enter` | Focus next pane |
+| `Enter` | Focus next pane; on the `temp` row, expand or fold it |
 
 #### Conversation pane
 

@@ -173,6 +173,7 @@ fn draw(frame: &mut Frame, app: &mut App) {
     let projects_collapsed = app.focus != app::FocusPane::Projects;
     let project_list = ProjectList::new(
         &app.projects,
+        app.temp_expanded,
         projects_focused,
         projects_collapsed,
         &app.theme,
@@ -345,7 +346,7 @@ fn draw_help_overlay(frame: &mut Frame, area: Rect) {
         Line::from("  k / Up            Move up / scroll"),
         Line::from("  g                 Go to top"),
         Line::from("  G                 Go to bottom"),
-        Line::from("  Enter             Select / enter pane"),
+        Line::from("  Enter             Enter pane / fold temp"),
         Line::from(""),
         Line::from("  Display"),
         Line::from("  ───────"),

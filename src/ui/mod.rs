@@ -9,6 +9,6 @@ pub mod text;
 pub use agent_list::{AgentList, AgentListState};
 pub use conversation::{ConversationState, ConversationView};
 pub use layout::{AppLayout, FocusedPane, LayoutConfig};
-pub use project_list::{ProjectList, ProjectListState};
+pub use project_list::{ProjectList, ProjectListState, ProjectRow, project_rows};
 pub use session_list::{SessionList, SessionListState};
 pub use styles::Theme;

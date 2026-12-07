@@ -8,7 +8,10 @@ use crate::logs::{
     Agent, DisplayEntry, Project, Session, Tail, TailBatch, ToolCallResult, discover_agents,
     discover_projects, discover_sessions, merge_tool_results,
 };
-use crate::ui::{AgentListState, ConversationState, ProjectListState, SessionListState, Theme};
+use crate::ui::{
+    AgentListState, ConversationState, ProjectListState, ProjectRow, SessionListState, Theme,
+    project_rows,
+};
 
 /// Maximum number of conversation entries to keep in memory.
 /// When exceeded, oldest entries are dropped.
@@ -37,7 +40,10 @@ pub struct App {
     pub sessions: Vec<Session>,
     pub agents: Vec<Agent>,
     pub conversation: VecDeque<DisplayEntry>,
+    /// Selects a row of `project_rows`, not an index into `projects`
     pub project_state: ProjectListState,
+    /// Whether the temp projects are listed below their row
+    pub temp_expanded: bool,
     pub session_state: SessionListState,
     pub agent_state: AgentListState,
     pub conversation_state: ConversationState,
@@ -74,20 +80,30 @@ pub struct App {
 
 impl App {
     pub fn new(theme: Theme, super_follow_enabled: bool) -> Self {
-        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
         let mut error_message = None;
         let projects = discover_projects().unwrap_or_else(|e| {
             error_message = Some(format!("Failed to load projects: {e}"));
             Vec::new()
         });
 
-        let mut app = Self {
+        let mut app = Self::with_projects(theme, super_follow_enabled, projects);
+        app.error_message = error_message;
+        app.sync();
+        app
+    }
+
+    /// An app listing `projects`, with nothing loaded for the selection yet.
+    fn with_projects(theme: Theme, super_follow_enabled: bool, projects: Vec<Project>) -> Self {
+        let (refresh_tx, refresh_rx) = mpsc::unbounded_channel();
+
+        Self {
             focus: FocusPane::Projects,
             projects,
             sessions: Vec::new(),
             agents: Vec::new(),
             conversation: VecDeque::new(),
             project_state: ProjectListState::new(),
+            temp_expanded: false,
             session_state: SessionListState::new(),
             agent_state: AgentListState::new(),
             conversation_state: ConversationState::new(),
@@ -96,7 +112,7 @@ impl App {
             expand_tools: true,
             show_help: false,
             viewport_height: None,
-            error_message,
+            error_message: None,
             entries_truncated: 0,
             parse_errors: Vec::new(),
             is_loading: false,
@@ -110,9 +126,7 @@ impl App {
             cached_project_width: None,
             cached_session_width: None,
             cached_agent_width: None,
-        };
-        app.sync();
-        app
+        }
     }
 
     pub fn cycle_focus(&mut self) {
@@ -141,10 +155,36 @@ impl App {
         self.expand_tools = !self.expand_tools;
     }
 
+    pub fn project_rows(&self) -> Vec<ProjectRow> {
+        project_rows(&self.projects, self.temp_expanded)
+    }
+
+    fn selected_project_row(&self) -> Option<ProjectRow> {
+        let idx = self.project_state.selected()?;
+        self.project_rows().get(idx).copied()
+    }
+
+    /// None while the cursor is on the temp row
     fn selected_project(&self) -> Option<&Project> {
-        self.project_state
-            .selected()
-            .and_then(|idx| self.projects.get(idx))
+        match self.selected_project_row()? {
+            ProjectRow::Project(i) => self.projects.get(i),
+            ProjectRow::Temp => None,
+        }
+    }
+
+    /// Folds or expands the temp projects if the cursor is on their row.
+    /// Returns whether it was.
+    pub fn toggle_temp_if_selected(&mut self) -> bool {
+        let on_temp_row = self.selected_project_row() == Some(ProjectRow::Temp);
+        if on_temp_row {
+            self.set_temp_expanded(!self.temp_expanded);
+        }
+        on_temp_row
+    }
+
+    fn set_temp_expanded(&mut self, expanded: bool) {
+        self.temp_expanded = expanded;
+        self.cached_project_width = None;
     }
 
     fn selected_session(&self) -> Option<&Session> {
@@ -298,15 +338,16 @@ impl App {
     fn apply_refresh(&mut self, snapshot: Snapshot) {
         self.refresh_in_flight = false;
 
+        let on_temp_row = self.selected_project_row() == Some(ProjectRow::Temp);
         let selected = self.selected_project().map(|p| p.path.clone());
         match snapshot.projects {
             Ok(projects) => {
                 self.projects = projects;
                 self.cached_project_width = None;
-                let idx = self
-                    .projects
-                    .iter()
-                    .position(|p| Some(&p.path) == selected.as_ref());
+                let idx = self.project_rows().iter().position(|row| match *row {
+                    ProjectRow::Temp => on_temp_row,
+                    ProjectRow::Project(i) => Some(&self.projects[i].path) == selected.as_ref(),
+                });
                 self.project_state.select(Some(idx.unwrap_or(0)));
             }
             Err(e) => self.error_message = Some(format!("Failed to refresh projects: {e}")),
@@ -346,10 +387,7 @@ impl App {
 
     /// Returns the abbreviated path of the selected project (compressed intermediate dirs)
     pub fn selected_project_abbreviated_path(&self) -> Option<String> {
-        self.project_state
-            .selected()
-            .and_then(|idx| self.projects.get(idx))
-            .map(|p| p.abbreviated_path())
+        self.selected_project().map(|p| p.abbreviated_path())
     }
 
     pub fn selected_session_name(&self) -> Option<String> {
@@ -372,7 +410,7 @@ impl App {
             width
         } else {
             use crate::ui::ProjectList;
-            let width = ProjectList::max_content_width(&self.projects);
+            let width = ProjectList::max_content_width(&self.projects, self.temp_expanded);
             self.cached_project_width = Some(width);
             width
         }
@@ -404,8 +442,18 @@ impl App {
 
     /// Selects the project, session and agent with the most recent activity
     fn switch_to_most_recent(&mut self) {
-        // Projects and sessions are sorted newest first
-        self.project_state.select(Some(0));
+        // Projects and sessions are sorted newest first. The newest project is
+        // not the first row when it is a temp one.
+        if let Some(newest) = self.projects.first() {
+            if newest.is_temp && !self.temp_expanded {
+                self.set_temp_expanded(true);
+            }
+            let row = self
+                .project_rows()
+                .iter()
+                .position(|row| *row == ProjectRow::Project(0));
+            self.project_state.select(row);
+        }
         self.sync_lists();
         self.session_state.select(Some(0));
         self.sync_lists();
@@ -413,6 +461,175 @@ impl App {
         let newest = (0..self.agents.len()).max_by_key(|&i| self.agents[i].last_modified);
         if newest.is_some() {
             self.agent_state.select(newest);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, SystemTime};
+
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+    use crate::input::handle_key_event;
+
+    /// A project with one session, whose logs are stored under `store`.
+    fn project(store: &Path, name: &str, is_temp: bool, age: u64) -> Project {
+        let path = store.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(format!("{name}-session.jsonl")), "{}\n").unwrap();
+        Project {
+            name: name.into(),
+            path,
+            encoded_path: name.into(),
+            original_path: PathBuf::from("/made/up").join(name),
+            last_modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1000 - age),
+            is_temp,
+            worktree_of: None,
+            qualifier: None,
+        }
+    }
+
+    /// Newest first: `one`, `scratch` (temp), `two`. So the rows are
+    /// `one`, `two`, temp and, when expanded, `scratch`.
+    fn projects(store: &Path) -> Vec<Project> {
+        vec![
+            project(store, "one", false, 1),
+            project(store, "scratch", true, 2),
+            project(store, "two", false, 3),
+        ]
+    }
+
+    fn app(super_follow: bool, projects: Vec<Project>) -> App {
+        let mut app = App::with_projects(Theme::default(), super_follow, projects);
+        app.sync_lists();
+        app
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        handle_key_event(app, KeyEvent::new(code, KeyModifiers::NONE));
+        app.sync_lists();
+    }
+
+    fn refresh(app: &mut App, projects: Vec<Project>) {
+        app.apply_refresh(Snapshot {
+            projects: Ok(projects),
+            sessions: None,
+            agents: None,
+        });
+        app.sync_lists();
+    }
+
+    /// The selected project and the sessions loaded for it
+    fn selection(app: &App) -> (Option<&str>, Vec<&str>) {
+        (
+            app.selected_project().map(|p| p.name.as_str()),
+            app.sessions.iter().map(|s| s.id.as_str()).collect(),
+        )
+    }
+
+    #[test]
+    fn enter_expands_and_folds_the_temp_row() {
+        let store = tempfile::tempdir().unwrap();
+        let mut app = app(false, projects(store.path()));
+        assert_eq!(selection(&app), (Some("one"), vec!["one-session"]));
+
+        press(&mut app, KeyCode::Char('G'));
+        assert_eq!(app.selected_project_row(), Some(ProjectRow::Temp));
+        assert_eq!(selection(&app), (None, vec![]));
+        assert_eq!(app.selected_project_abbreviated_path(), None);
+
+        press(&mut app, KeyCode::Enter);
+        assert!(app.temp_expanded);
+        assert_eq!(app.focus, FocusPane::Projects);
+        assert_eq!(app.selected_project_row(), Some(ProjectRow::Temp));
+
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selection(&app), (Some("scratch"), vec!["scratch-session"]));
+        press(&mut app, KeyCode::Char('j'));
+        assert_eq!(selection(&app).0, Some("one"));
+
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Char('k'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.temp_expanded);
+        assert_eq!(app.project_rows().len(), 3);
+        assert_eq!(app.selected_project_row(), Some(ProjectRow::Temp));
+
+        press(&mut app, KeyCode::Char('k'));
+        assert_eq!(selection(&app).0, Some("two"));
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.focus, FocusPane::Sessions);
+    }
+
+    #[test]
+    fn refresh_keeps_the_selected_row_as_projects_move() {
+        let store = tempfile::tempdir().unwrap();
+        // A newer temp and a newer regular project shift everything down
+        let reordered = || {
+            let mut all = vec![
+                project(store.path(), "new-temp", true, 0),
+                project(store.path(), "new", false, 0),
+            ];
+            all.extend(projects(store.path()));
+            all
+        };
+
+        for expanded in [false, true] {
+            let mut app = app(false, projects(store.path()));
+            app.set_temp_expanded(expanded);
+
+            app.project_state.select(Some(1));
+            app.sync_lists();
+            refresh(&mut app, reordered());
+            assert_eq!(selection(&app), (Some("two"), vec!["two-session"]));
+
+            let temp_row = app
+                .project_rows()
+                .iter()
+                .position(|row| *row == ProjectRow::Temp);
+            app.project_state.select(temp_row);
+            app.sync_lists();
+            refresh(&mut app, projects(store.path()));
+            assert_eq!(app.selected_project_row(), Some(ProjectRow::Temp));
+            assert_eq!(app.temp_expanded, expanded);
+        }
+
+        let mut app = app(false, projects(store.path()));
+        app.set_temp_expanded(true);
+        press(&mut app, KeyCode::Char('G'));
+        refresh(&mut app, reordered());
+        assert_eq!(selection(&app), (Some("scratch"), vec!["scratch-session"]));
+    }
+
+    #[test]
+    fn super_follow_leaves_temp_folded_for_a_regular_project() {
+        let store = tempfile::tempdir().unwrap();
+        let mut app = app(true, projects(store.path()));
+        press(&mut app, KeyCode::Char('G'));
+
+        refresh(&mut app, projects(store.path()));
+        assert!(!app.temp_expanded);
+        assert_eq!(selection(&app), (Some("one"), vec!["one-session"]));
+    }
+
+    #[test]
+    fn super_follow_expands_temp_to_reach_the_newest_project() {
+        let store = tempfile::tempdir().unwrap();
+        let mut app = app(true, projects(store.path()));
+        let mut all = vec![project(store.path(), "new-temp", true, 0)];
+        all.extend(projects(store.path()));
+
+        for _ in 0..2 {
+            refresh(&mut app, all.clone());
+            assert!(app.temp_expanded);
+            assert_eq!(
+                selection(&app),
+                (Some("new-temp"), vec!["new-temp-session"])
+            );
+            assert_eq!(app.agents.len(), 1);
         }
     }
 }
