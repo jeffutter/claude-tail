@@ -1,0 +1,3 @@
+# claude-tail ships as GitHub release binaries, built by CD from the tag.
+publish = false
+pre-release-commit-message = "Release v{{version}}"
