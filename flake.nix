@@ -36,6 +36,7 @@
             vhs
             rustToolchain
             cargo-nextest
+            cargo-release
             pkg-config
             lefthook
           ];
